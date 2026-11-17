@@ -403,7 +403,7 @@ public class GatewayDocOpenApiRewriter {
     }
 
     /**
-     * 将默认鉴权写入接口，并按 anonymous 规则移除 security。
+     * 将默认鉴权写入未声明 security 的接口；anonymous 规则命中的接口显式声明为空数组。
      */
     private void rewriteOperationSecurity(String requestPath,
                                           DocObjectNode root,
@@ -440,14 +440,14 @@ public class GatewayDocOpenApiRewriter {
                 }
 
                 if (anonymous) {
-                    operationObjectNode.remove("security");
+                    operationObjectNode.set("security", jsonMapper.createArrayNode());
                     return;
                 }
 
                 if (hasDefaultSecurityRequirement) {
                     DocJsonNode existingSecurity = operationObjectNode.get("security");
-                    if (existingSecurity == null || !existingSecurity.isArray() || existingSecurity
-                        .asArray() == null || existingSecurity.asArray().isEmptyArray()) {
+                    // 未声明或 null 才继承默认值；空数组是显式匿名，非空数组是显式要求，均不改写
+                    if (existingSecurity == null || !existingSecurity.isArray()) {
                         operationObjectNode.set("security", defaultSecurityRequirement.deepCopyArray());
                     }
                 }

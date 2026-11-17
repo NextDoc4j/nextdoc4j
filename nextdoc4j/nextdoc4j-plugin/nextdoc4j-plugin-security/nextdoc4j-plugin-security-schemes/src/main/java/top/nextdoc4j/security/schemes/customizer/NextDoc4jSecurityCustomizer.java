@@ -18,7 +18,6 @@
 package top.nextdoc4j.security.schemes.customizer;
 
 import io.swagger.v3.oas.models.Components;
-import io.swagger.v3.oas.models.Operation;
 import io.swagger.v3.oas.models.OpenAPI;
 import io.swagger.v3.oas.models.security.SecurityRequirement;
 import io.swagger.v3.oas.models.security.SecurityScheme;
@@ -77,6 +76,10 @@ public class NextDoc4jSecurityCustomizer implements GlobalOpenApiCustomizer {
 
         // 只设置 SecuritySchemes
         openApi.getComponents().setSecuritySchemes(securitySchemeMap);
+        // 重复执行定制时不再累加相同的全局安全要求
+        if (hasSecurityRequirement(openApi.getSecurity(), securitySchemeMap.keySet())) {
+            return;
+        }
         // 添加全局安全要求
         SecurityRequirement securityRequirement = new SecurityRequirement();
         securitySchemeMap.keySet().forEach(securityRequirement::addList);
@@ -106,16 +109,18 @@ public class NextDoc4jSecurityCustomizer implements GlobalOpenApiCustomizer {
         // 收集所有需要排除的路径
         Set<String> excludedPaths = collectExcludedPaths();
 
-        // 为所有接口添加鉴权（排除特定路径）
+        // 为未声明鉴权的接口添加默认鉴权；排除路径显式声明为匿名
         openApi.getPaths().forEach((path, pathItem) -> {
-            // 检查路径是否在排除列表中
-            if (isPathExcluded(path, excludedPaths)) {
-                return;
-            }
+            // 排除规则在文档中显式声明匿名，优先级高于接口上的鉴权声明
+            boolean excluded = isPathExcluded(path, excludedPaths);
 
-            // 为路径添加安全认证
             pathItem.readOperations().forEach(operation -> {
-                if (containsSecurityRequirement(operation, securitySchemeNames)) {
+                if (excluded) {
+                    operation.setSecurity(Collections.emptyList());
+                    return;
+                }
+                // 未声明（null）才补默认值；空列表表示显式匿名，非空列表是显式要求，均保留
+                if (operation.getSecurity() != null) {
                     return;
                 }
                 SecurityRequirement securityRequirement = new SecurityRequirement();
@@ -163,13 +168,9 @@ public class NextDoc4jSecurityCustomizer implements GlobalOpenApiCustomizer {
     }
 
     /**
-     * 判断当前 Operation 是否已包含相同鉴权要求，避免重复追加。
+     * 判断安全要求列表中是否已包含指定方案组合，避免重复追加。
      */
-    private boolean containsSecurityRequirement(Operation operation, Set<String> securitySchemeNames) {
-        if (operation == null || securitySchemeNames == null || securitySchemeNames.isEmpty()) {
-            return false;
-        }
-        List<SecurityRequirement> securityRequirements = operation.getSecurity();
+    private boolean hasSecurityRequirement(List<SecurityRequirement> securityRequirements, Set<String> securitySchemeNames) {
         if (securityRequirements == null || securityRequirements.isEmpty()) {
             return false;
         }
