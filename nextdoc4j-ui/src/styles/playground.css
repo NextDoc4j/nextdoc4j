@@ -372,6 +372,73 @@
 .playground-panel__heading-actions button {
   width: 25px;
 }
+.playground-post-result {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  color: var(--legacy-muted);
+}
+.playground-post-result.is-passed {
+  color: var(--playground-success);
+}
+.playground-post-result.is-mismatch {
+  color: #d97706;
+}
+.playground-post-result.is-error {
+  color: #dc2626;
+}
+.playground-post-result__spinner {
+  width: 12px;
+  height: 12px;
+  border: 2px solid var(--legacy-line);
+  border-top-color: var(--legacy-muted);
+  border-radius: 50%;
+  animation: playground-spin 0.7s linear infinite;
+}
+.global-tooltip.playground-post-result-tooltip {
+  width: min(300px, calc(100vw - 24px));
+  padding: 12px 14px;
+  color: var(--ui-text);
+  background: var(--ui-surface);
+  border-color: var(--ui-line);
+  border-radius: 8px;
+  font:
+    14px/1.6 system-ui,
+    sans-serif;
+  white-space: normal;
+}
+.playground-post-result-tooltip__content {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 14px;
+}
+.playground-post-result-tooltip__title {
+  font-size: 14px;
+  font-weight: 600;
+}
+.playground-post-result-tooltip__step {
+  color: var(--ui-text);
+  font-weight: 500;
+}
+.playground-post-result-tooltip__row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  color: var(--ui-muted);
+}
+.playground-post-result-tooltip__row b {
+  color: var(--ui-text);
+  font: 500 14px/1.6 var(--font-mono);
+  overflow-wrap: anywhere;
+}
+.playground-post-result-tooltip__message {
+  color: var(--ui-text);
+  overflow-wrap: anywhere;
+}
 .playground-panel__body {
   flex: 1;
   min-width: 0;
@@ -2948,11 +3015,11 @@ html.dark .image-node-card {
   padding: 1px 5px;
   border-radius: 3px;
   font-weight: 700;
-  font-size: 10px;
+  font-size: 12px;
   font-family: var(--playground-mono);
   margin-right: 6px;
   flex-shrink: 0;
-  line-height: 1;
+  line-height: 1.2;
 }
 
 .playground-console-badge.is-pass {
@@ -2961,10 +3028,17 @@ html.dark .image-node-card {
   border: 1px solid color-mix(in srgb, #059669 30%, transparent);
 }
 
-.playground-console-badge.is-fail {
+.playground-console-badge.is-log-error,
+.playground-console-badge.is-error {
   background: color-mix(in srgb, #dc2626 15%, transparent);
   color: #dc2626;
   border: 1px solid color-mix(in srgb, #dc2626 30%, transparent);
+}
+
+.playground-console-badge.is-mismatch {
+  background: color-mix(in srgb, #d97706 15%, transparent);
+  color: #b45309;
+  border: 1px solid color-mix(in srgb, #d97706 30%, transparent);
 }
 
 .workflow-step-public-key {

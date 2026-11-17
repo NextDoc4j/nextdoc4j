@@ -13,11 +13,12 @@ import {
 } from './pre-post-engine';
 import type {
   ConsoleLogEntry,
+  PostResponseResult,
   PrePostPhaseConfig,
   WorkflowRuntime,
   WorkflowStep,
 } from './pre-post-types';
-import { canRunWorkflowStepManually } from './pre-post-types';
+import { canRunWorkflowStepManually, hasAutomaticWorkflowSteps } from './pre-post-types';
 import {
   applyPathParameters,
   buildDebugRequest,
@@ -146,6 +147,8 @@ export function usePlaygroundRequest({
   const [sseDropped, setSseDropped] = useState(0);
   const [sending, setSending] = useState(false);
   const [streaming, setStreaming] = useState(false);
+  const [postProcessing, setPostProcessing] = useState(false);
+  const [postResult, setPostResult] = useState<PostResponseResult>();
   const [sentRequest, setSentRequest] = useState<RequestSnapshot>();
   const activeRequestRef = useRef<AbortController | undefined>(undefined);
   const requestTimerRef = useRef<number | undefined>(undefined);
@@ -153,6 +156,8 @@ export function usePlaygroundRequest({
   useEffect(() => {
     setSending(false);
     setStreaming(false);
+    setPostProcessing(false);
+    setPostResult(undefined);
     setFormattingResponse(false);
     setResponseText('');
     setResponseRawText('');
@@ -365,6 +370,8 @@ export function usePlaygroundRequest({
     setSseEvents([]);
     setSseDropped(0);
     setStreaming(false);
+    setPostProcessing(false);
+    setPostResult(undefined);
     setSending(true);
 
     const nextController = new AbortController();
@@ -446,14 +453,14 @@ export function usePlaygroundRequest({
         try {
           JSON.parse(activeBody);
         } catch {
-          throw new Error('JSON 格式有误，请检查前置操作和请求内容');
+          throw new Error('JSON 格式有误，请检查前置处理和请求内容');
         }
       }
       if (bodyKind === 'xml') formatPlaygroundXml(activeBody);
       const activePath =
         pathOverride === undefined ? operation.path : `/${pathOverride.replace(/^\/+/, '')}`;
       if (/\{[^{}]+\}/u.test(applyPathParameters(activePath, activePathParams)))
-        throw new Error('请填写路径参数或通过前置操作设置路径参数');
+        throw new Error('请填写路径参数或通过前置处理设置路径参数');
       // Defaults and user overrides were resolved before the pipeline; explicit step writes win.
       const actualRequest = buildDebugRequest({
         apiBase: getApiBase(),
@@ -570,6 +577,7 @@ export function usePlaygroundRequest({
           publish();
         }
         if (activeRequestRef.current !== nextController) return;
+        setStreaming(false);
         setResponseMetrics((current) =>
           current
             ? {
@@ -619,44 +627,49 @@ export function usePlaygroundRequest({
         workflowResponseText = parsed.rawText ?? '';
         workflowResponseJson = parsed.data;
       }
-      nextController.signal.throwIfAborted();
 
-      await executePostResponsePipeline(postResponseConfig, {
-        runtime,
-        body: activeBody,
-        bodyKind,
-        headers: [...actualRequest.headers].map(([name, value]) => ({
-          enabled: true,
-          name,
-          value,
-        })),
-        queryParams: activeQueryParams,
-        pathParams: activePathParams,
-        formFields: activeFormFields,
-        urlEncodedFields: activeUrlEncodedFields,
-        cookies: activeCookies,
-        securityKeys: securitySchemes.map((item) => item.key),
-        securitySchemes: document.components?.securitySchemes,
-        apiBase: getApiBase(),
-        origin: window.location.origin,
-        requestPrefix,
-        sendBrowserCredentials,
-        onLog: (entry) => {
-          if (activeRequestRef.current === nextController) appendLog(entry);
-        },
-        onSecurityValuesChange: (values) => {
-          if (activeRequestRef.current === nextController && !nextController.signal.aborted)
-            onSecurityValuesChange(values);
-        },
-        response: {
-          headers: Object.fromEntries(receivedHeaders),
-          json: workflowResponseJson,
-          status: fetchResponse.status,
-          text: workflowResponseText,
-        },
-        securityValues: activeSecurityValues,
-        signal: nextController.signal,
-      });
+      if (hasAutomaticWorkflowSteps(postResponseConfig)) {
+        setPostProcessing(true);
+        const result = await executePostResponsePipeline(postResponseConfig, {
+          runtime,
+          body: activeBody,
+          bodyKind,
+          headers: [...actualRequest.headers].map(([name, value]) => ({
+            enabled: true,
+            name,
+            value,
+          })),
+          queryParams: activeQueryParams,
+          pathParams: activePathParams,
+          formFields: activeFormFields,
+          urlEncodedFields: activeUrlEncodedFields,
+          cookies: activeCookies,
+          securityKeys: securitySchemes.map((item) => item.key),
+          securitySchemes: document.components?.securitySchemes,
+          apiBase: getApiBase(),
+          origin: window.location.origin,
+          requestPrefix,
+          sendBrowserCredentials,
+          onLog: (entry) => {
+            if (activeRequestRef.current === nextController) appendLog(entry);
+          },
+          onSecurityValuesChange: (values) => {
+            if (activeRequestRef.current === nextController && !nextController.signal.aborted)
+              onSecurityValuesChange(values);
+          },
+          response: {
+            headers: Object.fromEntries(receivedHeaders),
+            json: workflowResponseJson,
+            status: fetchResponse.status,
+            text: workflowResponseText,
+          },
+          securityValues: activeSecurityValues,
+          signal: nextController.signal,
+        });
+        if (activeRequestRef.current !== nextController) return;
+        setPostResult(result);
+        setPostProcessing(false);
+      }
     } catch (error) {
       if (activeRequestRef.current !== nextController) return;
       const message = nextController.signal.aborted
@@ -673,6 +686,7 @@ export function usePlaygroundRequest({
         if (!nextController.signal.aborted)
           saveFlow({ flow: runtime.flow, results: flowSession.results });
         setStreaming(false);
+        setPostProcessing(false);
         setSending(false);
         activeRequestRef.current = undefined;
       }
@@ -713,6 +727,8 @@ export function usePlaygroundRequest({
     sseDropped,
     sending,
     streaming,
+    postProcessing,
+    postResult,
     sentRequest,
     setResponseText,
     setFormattingResponse,

@@ -40,8 +40,9 @@ import {
   type ParameterOverrides,
 } from './parameter-overrides';
 import { PlaygroundResponsePanel } from './playground-response-panel';
+import { PostResultIndicator } from './post-result-indicator';
 import { PrePostOperationPanel } from './pre-post-panel';
-import type { PrePostPhaseConfig } from './pre-post-types';
+import { hasAutomaticWorkflowSteps, type PrePostPhaseConfig } from './pre-post-types';
 import {
   createDefaultDraft,
   defaultParameters,
@@ -765,6 +766,8 @@ export function Playground({
     sseDropped,
     sending,
     streaming,
+    postProcessing,
+    postResult,
     sentRequest,
     setResponseText,
     setFormattingResponse,
@@ -1423,16 +1426,18 @@ export function Playground({
   }, [responseMode, responseLimited, responseRawText, responseText, responseSearch]);
   const preActionCount = preRequestConfig.steps.filter((item) => item.enabled).length;
   const postActionCount = postResponseConfig.steps.filter((item) => item.enabled).length;
+  const hasAutomaticPostSteps = hasAutomaticWorkflowSteps(postResponseConfig);
 
   const requestTabs: Array<{ label: string; value: RequestTab }> = [
     { label: `Params ${pathRows.length + queryRows.length}`, value: 'params' },
     { label: 'Body', value: 'body' },
     { label: `Headers ${headerRows.length}`, value: 'headers' },
     { label: `Cookies ${cookieRows.length}`, value: 'cookies' },
-    { label: preActionCount ? `前置操作 ${preActionCount}` : '前置操作', value: 'pre-request' },
-    { label: postActionCount ? `后置操作 ${postActionCount}` : '后置操作', value: 'post-response' },
+    { label: preActionCount ? `前置处理 ${preActionCount}` : '前置处理', value: 'pre-request' },
+    { label: postActionCount ? `后置处理 ${postActionCount}` : '后置处理', value: 'post-response' },
   ];
   const statusReasonText = useMemo(() => {
+    if (postProcessing) return '后置处理中';
     if (sending) return '请求中';
     if (responseError) return responseError;
     if (!responseMetrics) return undefined;
@@ -1462,24 +1467,13 @@ export function Playground({
       504: 'Gateway Timeout',
     };
     return commonReasons[responseMetrics.status] || `${responseMetrics.status}`;
-  }, [sending, responseError, responseMetrics]);
+  }, [postProcessing, sending, responseError, responseMetrics]);
 
   const liveResponseLabel = useMemo(() => {
     const base =
       streaming || sseEvents.length
         ? `实时响应 ${sseEvents.length}${sseDropped ? `（已省略 ${sseDropped} 条）` : ''}`
         : '实时响应';
-
-    if (sending) {
-      return (
-        <span className="playground-tab-label">
-          <span>{base}</span>
-          <span className="playground-status-badge is-pending" title="请求中">
-            ...
-          </span>
-        </span>
-      );
-    }
 
     if (responseError) {
       return (
@@ -1506,6 +1500,17 @@ export function Playground({
       );
     }
 
+    if (sending) {
+      return (
+        <span className="playground-tab-label">
+          <span>{base}</span>
+          <span className="playground-status-badge is-pending" title="请求中">
+            ...
+          </span>
+        </span>
+      );
+    }
+
     return base;
   }, [
     streaming,
@@ -1526,9 +1531,28 @@ export function Playground({
       },
       { label: '头信息', value: 'headers' },
       { label: '实际请求', value: 'request' },
-      { label: consoleLogs.length ? `控制台 ${consoleLogs.length}` : '控制台', value: 'console' },
+      {
+        label: (
+          <span className="playground-tab-label">
+            <span>{consoleLogs.length ? `控制台 ${consoleLogs.length}` : '控制台'}</span>
+            <PostResultIndicator
+              hasAutomaticSteps={hasAutomaticPostSteps}
+              postProcessing={postProcessing}
+              postResult={postResult}
+            />
+          </span>
+        ),
+        value: 'console',
+      },
     ],
-    [liveResponseLabel, statusReasonText, consoleLogs.length],
+    [
+      liveResponseLabel,
+      statusReasonText,
+      consoleLogs.length,
+      hasAutomaticPostSteps,
+      postProcessing,
+      postResult,
+    ],
   );
 
   return (

@@ -326,7 +326,7 @@ export function PlaygroundResponsePanel({
                 >
                   扫描完整响应中的图片
                 </button>
-                大响应仅预览前 256 KiB，搜索限于预览；复制、下载和后置操作使用完整内容。
+                大响应仅预览前 256 KiB，搜索限于预览；复制、下载和后置处理使用完整内容。
                 {responseJson !== undefined && (
                   <button
                     type="button"
@@ -338,7 +338,7 @@ export function PlaygroundResponsePanel({
                 )}
               </p>
             )}
-            {sending && !streaming ? (
+            {sending && !streaming && !responseMetrics ? (
               <div className="playground-empty">
                 <span className="playground-loading" />
                 <strong>正在等待响应</strong>
@@ -564,7 +564,7 @@ export function PlaygroundResponsePanel({
                 <div className="playground-empty">
                   <b>∅</b>
                   <strong>暂无执行日志</strong>
-                  <p>点击“发送”将按顺序执行前置操作、网络请求与后置校验</p>
+                  <p>点击“发送”将按顺序执行前置处理、网络请求与后置处理</p>
                 </div>
               ) : (
                 filteredConsoleLogs.map((log, idx) => (
@@ -581,9 +581,15 @@ export function PlaygroundResponsePanel({
                     {log.status === 'skip' && (
                       <span className="playground-console-badge">跳过</span>
                     )}
-                    {log.status === 'fail' && (
-                      <span className="playground-console-badge is-fail">
-                        {log.category === 'ASSERT' ? 'FAIL' : '失败'}
+                    {log.status === 'mismatch' && (
+                      <span className="playground-console-badge is-mismatch">不符</span>
+                    )}
+                    {log.status === 'error' && (
+                      <span className="playground-console-badge is-error">异常</span>
+                    )}
+                    {log.status === 'log-error' && (
+                      <span className="playground-console-badge is-log-error">
+                        错误日志
                       </span>
                     )}
                     <span className="playground-console-content">{log.content}</span>

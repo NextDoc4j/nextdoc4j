@@ -2,9 +2,12 @@ import { buildSecurityCredentials } from '../security/security';
 import { resolveRequestBase } from '../../lib/http';
 import { runPipelineScript } from './pre-post-script-runner';
 import type {
+  PostResponseIssue,
+  PostResponseResult,
   PrePostPhaseConfig,
   PrePostPhase,
   WorkflowStep,
+  WorkflowStepOutcome,
   WorkflowContext,
   WorkflowRuntime,
   WorkflowResponse,
@@ -909,6 +912,27 @@ function writeJsonPath(value: unknown, path: string, next: unknown): unknown {
   return value;
 }
 
+/** Marks a read whose configured field does not exist, so checks can report a mismatch. */
+class WorkflowMissingPathError extends Error {
+  constructor(path: string) {
+    super(`未找到字段或变量：${path}`);
+    this.name = 'WorkflowMissingPathError';
+  }
+}
+
+/** Marks a check whose comparison did not hold, with the values shown to the user. */
+class WorkflowCheckMismatchError extends Error {
+  readonly expected?: string;
+  readonly actual?: string;
+
+  constructor(message: string, expected?: string, actual?: string) {
+    super(message);
+    this.name = 'WorkflowCheckMismatchError';
+    this.expected = expected;
+    this.actual = actual;
+  }
+}
+
 /** Resolves a required path, preserving zero, false, empty strings and null.
  * @param value Typed source data.
  * @param path Optional root or supported JSON path.
@@ -916,8 +940,104 @@ function writeJsonPath(value: unknown, path: string, next: unknown): unknown {
  */
 function readPath(value: unknown, path = '$'): unknown {
   const result = extractByJsonPath(value, path || '$');
-  if (result === undefined) throw new Error(`未找到字段或变量：${path}`);
+  if (result === undefined) throw new WorkflowMissingPathError(path);
   return result;
+}
+
+const sensitiveCheckPath = /password|token|secret|authorization|api[_-]?key/i;
+
+/** Identifies check values that must not be copied into diagnostics.
+ * @param step Check source and field path.
+ * @param value Actual checked value.
+ * @param expected Expected value.
+ * @param credentials Current authentication values.
+ * @returns Whether comparison values should be hidden.
+ */
+function isSensitiveCheck(
+  step: WorkflowStep,
+  value: unknown,
+  expected: string,
+  credentials: Record<string, string>,
+): boolean {
+  if (step.source === 'response' && step.sourcePart === 'status') return false;
+  if (sensitiveCheckPath.test(step.path ?? '')) return true;
+  for (const key in credentials) {
+    const credential = credentials[key];
+    if (credential && (value === credential || expected === credential)) return true;
+  }
+  return false;
+}
+
+/** Formats a bounded value preview for check results and tooltips.
+ * @param value Compared or returned value.
+ * @param redact Whether the value contains authentication information.
+ * @returns Single-line preview of at most 80 characters, followed by an ellipsis when truncated.
+ */
+function previewValue(value: unknown, redact = false): string {
+  if (redact) return '[已隐藏]';
+  const text = Array.isArray(value)
+    ? `数组（${value.length} 项）`
+    : value !== null && typeof value === 'object'
+      ? '对象'
+      : typeof value === 'function'
+        ? '函数'
+        : String(value);
+  const preview = text.slice(0, 80).replace(/\s+/g, ' ');
+  return text.length > 80 ? `${preview}…` : preview;
+}
+
+/** Classifies a rejected step as a check mismatch or a genuine execution error.
+ * @param step Step that rejected.
+ * @param error Thrown value.
+ * @param credentials Current authentication values.
+ * @returns Structured classification without guessing from error prose.
+ */
+function classifyStepFailure(
+  step: WorkflowStep,
+  error: unknown,
+  credentials: Record<string, string>,
+): Pick<WorkflowStepOutcome, 'status' | 'expected' | 'actual'> & { message: string } {
+  if (error instanceof WorkflowCheckMismatchError)
+    return {
+      status: 'mismatch',
+      message: error.message,
+      expected: error.expected,
+      actual: error.actual,
+    };
+  if (step.type === 'assert' && error instanceof WorkflowMissingPathError)
+    return {
+      status: 'mismatch',
+      message: error.message,
+      expected:
+        step.operator === 'not-empty'
+          ? '非空值'
+          : previewValue(
+              step.expectedValue ?? '',
+              isSensitiveCheck(step, undefined, step.expectedValue ?? '', credentials),
+            ),
+      actual: previewValue(error.message),
+    };
+  // A received HTTP response rejected by allowHttpErrors is an unmet request expectation.
+  if (error instanceof Error && 'response' in error) {
+    const response = (error as Error & { response?: WorkflowResponse }).response;
+    const status = response?.status;
+    if (
+      typeof status === 'number' &&
+      status >= 100 &&
+      status <= 599 &&
+      (status < 200 || status >= 300)
+    )
+      return {
+        status: 'mismatch',
+        message: error.message,
+        expected: 'HTTP 2xx',
+        actual: `HTTP ${status}`,
+      };
+  }
+  return {
+    status: 'error',
+    message: error instanceof Error ? error.message : String(error),
+  };
 }
 
 /** Converts a workflow value to request text without losing object structure.
@@ -1047,7 +1167,11 @@ export async function executeWorkflowSteps(
    * @param status Execution outcome.
    * @returns Nothing; forwards an entry to the console.
    */
-  const log = (step: WorkflowStep, content: string, status: 'pass' | 'fail' | 'skip' | 'info') =>
+  const log = (
+    step: WorkflowStep,
+    content: string,
+    status: 'error' | 'info' | 'log-error' | 'mismatch' | 'pass' | 'skip',
+  ) =>
     context.onLog({
       category:
         step.type === 'assert' ? 'ASSERT' : phase === 'pre-request' ? 'PRE-REQ' : 'POST-RES',
@@ -1147,7 +1271,7 @@ export async function executeWorkflowSteps(
       context.onSecurityValuesChange?.(security);
       return;
     }
-    if (phase !== 'pre-request') throw new Error('后置操作不能修改已发送的请求');
+    if (phase !== 'pre-request') throw new Error('后置处理不能修改已发送的请求');
     if (context.manualStepId) throw new Error('手动步骤不能修改主请求，请设置为随主请求自动执行');
     if (target === 'text') {
       if (context.bodyKind && !['json', 'raw', 'xml'].includes(context.bodyKind))
@@ -1332,6 +1456,7 @@ export async function executeWorkflowSteps(
           if (step.saveAs)
             delete (step.scope === 'flow' ? runtime.flow : runtime.variables)[step.saveAs];
           log(step, '执行条件不满足', 'skip');
+          context.onStepOutcome?.({ stepId: step.id, name: step.name, status: 'skip' });
           continue;
         }
       }
@@ -1536,7 +1661,7 @@ export async function executeWorkflowSteps(
             run(nextdoc, {
               log: (...args: unknown[]) => log(step, args.map(String).join(' '), 'info'),
               info: (...args: unknown[]) => log(step, args.map(String).join(' '), 'info'),
-              error: (...args: unknown[]) => log(step, args.map(String).join(' '), 'fail'),
+              error: (...args: unknown[]) => log(step, args.map(String).join(' '), 'log-error'),
               warn: (...args: unknown[]) => log(step, args.map(String).join(' '), 'info'),
             }),
             context.signal,
@@ -1574,19 +1699,39 @@ export async function executeWorkflowSteps(
         } else if (step.type === 'write' || step.type === 'security') {
           write(step.type === 'security' ? 'security' : step.targetType, step.targetField, output);
         } else if (step.type === 'assert') {
+          const expected = step.expectedValue ?? '';
           const pass =
             step.operator === 'not-empty'
-              ? output !== null && String(output).trim() !== ''
+              ? output !== undefined && output !== null && String(output).trim() !== ''
               : step.operator === 'contains'
-                ? asText(output).includes(step.expectedValue ?? '')
-                : String(output) === (step.expectedValue ?? '');
-          if (!pass) throw new Error(`校验失败：${step.path || '$'} ${step.operator}`);
+                ? asText(output).includes(expected)
+                : String(output) === expected;
+          if (!pass) {
+            const redact = isSensitiveCheck(step, output, expected, security);
+            const actual = previewValue(output, redact);
+            const expectedPreview = previewValue(expected, redact);
+            throw new WorkflowCheckMismatchError(
+              step.operator === 'not-empty'
+                ? '值为空'
+                : step.operator === 'contains'
+                  ? `预期包含“${expectedPreview}”，实际 ${actual}`
+                  : `预期 ${expectedPreview}，实际 ${actual}`,
+              step.operator === 'not-empty' ? '非空值' : expectedPreview,
+              step.operator === 'not-empty' ? '空' : actual,
+            );
+          }
         }
       }
       context.signal?.throwIfAborted();
       runtime.results[step.id] = output;
       if (step.saveAs) write(step.scope === 'flow' ? 'flow' : 'variable', step.saveAs, output);
       if (step.type === 'extract' && !step.saveAs) throw new Error('请填写保存变量名');
+      context.onStepOutcome?.({
+        stepId: step.id,
+        name: step.name,
+        status: 'pass',
+        isCheck: step.type === 'assert',
+      });
       log(
         step,
         `${step.source || step.type}${step.path ? ` → ${step.path}` : ''}${step.type === 'write' || step.type === 'security' ? ` → ${step.targetType || 'security'}.${step.targetField}` : step.writeBack ? ' → 替换本次请求原字段' : step.saveAs ? ` → ${step.scope === 'flow' ? '流程' : '本次'}变量 ${step.saveAs}` : ' → 步骤结果'}`,
@@ -1598,7 +1743,14 @@ export async function executeWorkflowSteps(
       if (step.saveAs)
         delete (step.scope === 'flow' ? runtime.flow : runtime.variables)[step.saveAs];
       context.signal?.throwIfAborted();
-      log(step, error instanceof Error ? error.message : String(error), 'fail');
+      const failure = classifyStepFailure(step, error, security);
+      context.onStepOutcome?.({
+        stepId: step.id,
+        name: step.name,
+        ...failure,
+        cause: error,
+      });
+      log(step, failure.message, failure.status);
       if (step.failurePolicy === 'abort') throw error;
     }
   }
@@ -1674,12 +1826,35 @@ export async function executePreRequestPipeline(
 /** Runs response processing while keeping the received HTTP response readable.
  * @param config Ordered workflow steps.
  * @param context Response, shared runtime and explicit authentication callbacks.
- * @returns Nothing; step errors remain visible in the console.
+ * @returns Structured outcome; step failures and cancellation never reject.
  */
 export async function executePostResponsePipeline(
   config: PrePostPhaseConfig,
   context: Partial<WorkflowContext> & Pick<WorkflowContext, 'onLog' | 'response'>,
-): Promise<void> {
+): Promise<PostResponseResult> {
+  let passedChecks = 0;
+  let passedSteps = 0;
+  let skippedSteps = 0;
+  let mismatchCount = 0;
+  let errorCount = 0;
+  let firstMismatch: PostResponseIssue | undefined;
+  let firstError: PostResponseIssue | undefined;
+  let halted = false;
+  let reportedFailure = false;
+  let reportedCause: unknown;
+  /** Converts one step outcome into the compact issue stored for the tooltip.
+   * @param outcome Classified step result.
+   * @returns First displayed reason for that step.
+   */
+  const toIssue = (outcome: WorkflowStepOutcome): PostResponseIssue => ({
+    stepName: previewValue(outcome.name),
+    message: previewValue(
+      outcome.message ||
+        (outcome.status === 'mismatch' ? '校验不符合预期' : '未提供异常信息'),
+    ),
+    expected: outcome.expected,
+    actual: outcome.actual,
+  });
   try {
     await executeWorkflowSteps(config.steps, 'post-response', {
       body: '',
@@ -1689,8 +1864,65 @@ export async function executePostResponsePipeline(
       setHeaders: () => undefined,
       setQueryParams: () => undefined,
       ...context,
+      // Structured step results are the only source of the post-processing verdict.
+      onStepOutcome: (outcome) => {
+        if (outcome.status === 'mismatch' || outcome.status === 'error') {
+          reportedFailure = true;
+          reportedCause = outcome.cause;
+        }
+        if (outcome.status === 'mismatch') {
+          mismatchCount++;
+          firstMismatch ??= toIssue(outcome);
+        } else if (outcome.status === 'error') {
+          errorCount++;
+          firstError ??= toIssue(outcome);
+        } else if (outcome.status === 'skip') skippedSteps++;
+        else if (outcome.isCheck) passedChecks++;
+        else passedSteps++;
+      },
     });
-  } catch {
-    context.signal?.throwIfAborted();
+  } catch (error) {
+    if (!context.signal?.aborted) {
+      halted = true;
+      if (!reportedFailure || error !== reportedCause) {
+        errorCount++;
+        firstError ??= {
+          stepName: '后置处理',
+          message:
+            previewValue(error instanceof Error ? error.message : String(error)) ||
+            '未提供异常信息',
+        };
+      }
+    }
   }
+  const cancelled = Boolean(context.signal?.aborted);
+  const issueCount = mismatchCount + errorCount;
+  const counts = {
+    ...(passedChecks ? { passedChecks } : {}),
+    ...(skippedSteps ? { skippedSteps } : {}),
+    ...(halted ? { halted } : {}),
+  };
+  // Cancellation after a recorded issue must not erase the mismatch or error.
+  const lateCancel = cancelled ? { cancelled: true } : {};
+  if (firstError)
+    return {
+      status: 'error',
+      issue: firstError,
+      ...(issueCount > 1 ? { otherIssueCount: issueCount - 1 } : {}),
+      ...counts,
+      ...lateCancel,
+    };
+  if (firstMismatch)
+    return {
+      status: 'mismatch',
+      issue: firstMismatch,
+      ...(issueCount > 1 ? { otherIssueCount: issueCount - 1 } : {}),
+      ...counts,
+      ...lateCancel,
+    };
+  if (cancelled) return { status: 'cancelled', ...counts };
+  // Successful checks win over non-check steps; a run without checks is only "completed".
+  if (passedChecks) return { status: 'passed', ...counts };
+  if (passedSteps) return { status: 'completed', ...counts };
+  return { status: 'skipped', ...counts };
 }

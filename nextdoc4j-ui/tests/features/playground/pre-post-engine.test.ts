@@ -10,6 +10,7 @@ import {
   executeWorkflowSteps,
   extractByJsonPath,
 } from '../../../src/features/playground/pre-post-engine';
+import { hasAutomaticWorkflowSteps } from '../../../src/features/playground/pre-post-types';
 
 const preContext = () => ({
   body: '{"password":"plain"}',
@@ -228,7 +229,7 @@ it('round trips UTF-8 base64 including emoji', async () => {
   expect(context.setBody).toHaveBeenCalledWith(JSON.stringify('中文😀'));
 });
 
-it('stops failed post steps without rejecting the received response', async () => {
+it('reports failed post steps without rejecting or discarding the received response', async () => {
   const context = {
     response: { status: 200, json: {}, text: '{}' },
     securityValues: {},
@@ -236,38 +237,359 @@ it('stops failed post steps without rejecting the received response', async () =
     onLog: vi.fn(),
     onSecurityValuesChange: vi.fn(),
   };
-  await expect(
-    executePostResponsePipeline(
+  const result = await executePostResponsePipeline(
+    {
+      steps: [
+        {
+          id: '1',
+          name: '断言',
+          type: 'assert',
+          source: 'response',
+          path: 'status',
+          sourcePart: 'status',
+          expectedValue: '201',
+          enabled: true,
+          failurePolicy: 'abort',
+        },
+        {
+          id: '2',
+          name: '认证',
+          type: 'write',
+          source: 'fixed',
+          value: 'unexpected',
+          targetType: 'security',
+          enabled: true,
+          failurePolicy: 'abort',
+        },
+      ],
+    },
+    context,
+  );
+  expect(result).toEqual({
+    status: 'mismatch',
+    issue: {
+      stepName: '断言',
+      message: '预期 201，实际 200',
+      expected: '201',
+      actual: '200',
+    },
+    halted: true,
+  });
+  expect(context.response).toEqual({ status: 200, json: {}, text: '{}' });
+  expect(context.onLog).toHaveBeenCalledWith(expect.objectContaining({ status: 'mismatch' }));
+  expect(context.onSecurityValuesChange).not.toHaveBeenCalled();
+});
+
+it('keeps the execution error after continue even when a later step passes', async () => {
+  const result = await executePostResponsePipeline(
+    {
+      steps: [
+        {
+          id: 'bad',
+          name: '缺失字段',
+          type: 'extract',
+          source: 'response',
+          path: '$.missing',
+          saveAs: 'x',
+          enabled: true,
+          failurePolicy: 'continue',
+        },
+        {
+          id: 'good',
+          name: '状态校验',
+          type: 'assert',
+          source: 'response',
+          path: 'status',
+          sourcePart: 'status',
+          operator: 'equals',
+          expectedValue: '200',
+          enabled: true,
+          failurePolicy: 'abort',
+        },
+      ],
+    },
+    {
+      response: { status: 200, json: {}, text: '{}' },
+      securityValues: {},
+      onLog: vi.fn(),
+    },
+  );
+  expect(result).toEqual({
+    status: 'error',
+    issue: {
+      stepName: '缺失字段',
+      message: '未找到字段或变量：$.missing',
+    },
+    passedChecks: 1,
+  });
+});
+
+it('treats a missing assert field as a mismatch with a readable reason', async () => {
+  const result = await executePostResponsePipeline(
+    {
+      steps: [
+        {
+          id: 'assert',
+          name: '字段校验',
+          type: 'assert',
+          source: 'response',
+          path: '$.missing',
+          operator: 'equals',
+          expectedValue: 'ok',
+          enabled: true,
+          failurePolicy: 'abort',
+        },
+      ],
+    },
+    {
+      response: { status: 200, json: {}, text: '{}' },
+      securityValues: {},
+      onLog: vi.fn(),
+    },
+  );
+  expect(result).toEqual({
+    status: 'mismatch',
+    issue: {
+      stepName: '字段校验',
+      message: '未找到字段或变量：$.missing',
+      expected: 'ok',
+      actual: '未找到字段或变量：$.missing',
+    },
+    halted: true,
+  });
+});
+
+it.each([{}, { value: null }, { value: '' }])(
+  'does not pass not-empty for response %j',
+  async (json) => {
+    const result = await executePostResponsePipeline(
       {
         steps: [
           {
-            id: '1',
-            name: '断言',
+            id: 'assert',
+            name: '非空校验',
             type: 'assert',
             source: 'response',
-            path: 'status',
-            sourcePart: 'status',
-            expectedValue: '201',
-            enabled: true,
-            failurePolicy: 'abort',
-          },
-          {
-            id: '2',
-            name: '认证',
-            type: 'write',
-            source: 'fixed',
-            value: 'unexpected',
-            targetType: 'security',
+            path: '$.value',
+            operator: 'not-empty',
             enabled: true,
             failurePolicy: 'abort',
           },
         ],
       },
-      context,
-    ),
-  ).resolves.toBeUndefined();
-  expect(context.onLog).toHaveBeenCalledWith(expect.objectContaining({ status: 'fail' }));
-  expect(context.onSecurityValuesChange).not.toHaveBeenCalled();
+      {
+        response: { status: 200, json, text: JSON.stringify(json) },
+        securityValues: {},
+        onLog: vi.fn(),
+      },
+    );
+    expect(result.status).toBe('mismatch');
+    expect(result.issue?.stepName).toBe('非空校验');
+    expect(result.issue?.expected).toBe('非空值');
+  },
+);
+
+it('treats an auxiliary request HTTP error as a mismatch, not an execution error', async () => {
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('{}', { status: 500 })));
+  const onLog = vi.fn();
+  const result = await executePostResponsePipeline(
+    {
+      steps: [
+        {
+          id: 'request',
+          name: '辅助请求',
+          type: 'request',
+          endpoint: '/auth',
+          enabled: true,
+          failurePolicy: 'abort',
+        },
+      ],
+    },
+    {
+      origin: 'https://example.com',
+      response: { status: 200, json: {}, text: '{}' },
+      securityValues: {},
+      onLog,
+    },
+  );
+  expect(result).toEqual({
+    status: 'mismatch',
+    issue: {
+      stepName: '辅助请求',
+      message: '辅助请求返回 HTTP 500',
+      expected: 'HTTP 2xx',
+      actual: 'HTTP 500',
+    },
+    halted: true,
+  });
+  expect(onLog).toHaveBeenCalledWith(expect.objectContaining({ status: 'mismatch' }));
+});
+
+it('reports a script throw as an execution error', async () => {
+  const result = await executePostResponsePipeline(
+    {
+      steps: [
+        {
+          id: 'script',
+          name: '脚本',
+          type: 'script',
+          scriptCode: 'throw new Error("脚本中断")',
+          enabled: true,
+          failurePolicy: 'abort',
+        },
+      ],
+    },
+    {
+      response: { status: 200, json: {}, text: '{}' },
+      securityValues: {},
+      onLog: vi.fn(),
+    },
+  );
+  expect(result).toEqual({
+    status: 'error',
+    issue: { stepName: '脚本', message: '脚本中断' },
+    halted: true,
+  });
+});
+
+it('reports pass independently from an HTTP error status', async () => {
+  const result = await executePostResponsePipeline(
+    {
+      steps: [
+        {
+          id: '1',
+          name: '状态校验',
+          type: 'assert',
+          source: 'response',
+          path: 'status',
+          sourcePart: 'status',
+          operator: 'equals',
+          expectedValue: '500',
+          enabled: true,
+          failurePolicy: 'abort',
+        },
+      ],
+    },
+    {
+      response: { status: 500, json: {}, text: '{}' },
+      securityValues: {},
+      onLog: vi.fn(),
+    },
+  );
+  expect(result.status).toBe('passed');
+});
+
+it('reports all condition skips without treating them as a pass', async () => {
+  const result = await executePostResponsePipeline(
+    {
+      steps: [
+        {
+          id: '1',
+          name: '条件提取',
+          type: 'extract',
+          source: 'fixed',
+          value: 'value',
+          saveAs: 'skipped',
+          condition: { source: 'flow', path: 'missing' },
+          enabled: true,
+          failurePolicy: 'abort',
+        },
+      ],
+    },
+    {
+      response: { status: 200, json: {}, text: '{}' },
+      securityValues: {},
+      onLog: vi.fn(),
+    },
+  );
+  expect(result.status).toBe('skipped');
+});
+
+it('distinguishes absent automatic steps from skipped automatic steps', () => {
+  const base = {
+    name: '步骤',
+    type: 'assert' as const,
+    failurePolicy: 'abort' as const,
+  };
+  expect(
+    hasAutomaticWorkflowSteps({
+      steps: [{ ...base, id: 'disabled', enabled: false }],
+    }),
+  ).toBe(false);
+  expect(
+    hasAutomaticWorkflowSteps({
+      steps: [{ ...base, id: 'manual', enabled: true, trigger: 'manual' }],
+    }),
+  ).toBe(false);
+  expect(
+    hasAutomaticWorkflowSteps({
+      steps: [{ ...base, id: 'auto', enabled: true, trigger: 'auto' }],
+    }),
+  ).toBe(true);
+});
+
+it('reports cancellation separately while a post step is running', async () => {
+  const controller = new AbortController();
+  const fetchMock = vi.fn(
+    (_url: string, init: { signal?: AbortSignal }) =>
+      new Promise<Response>((_resolve, reject) => {
+        init.signal?.addEventListener('abort', () =>
+          reject(new DOMException('Aborted', 'AbortError')),
+        );
+      }),
+  );
+  vi.stubGlobal('fetch', fetchMock);
+  const running = executePostResponsePipeline(
+    {
+      steps: [
+        {
+          id: 'slow',
+          name: '辅助请求',
+          type: 'request',
+          endpoint: '/slow',
+          enabled: true,
+          failurePolicy: 'abort',
+        },
+      ],
+    },
+    {
+      origin: 'https://example.com',
+      response: { status: 200, json: {}, text: '{}' },
+      securityValues: {},
+      onLog: vi.fn(),
+      signal: controller.signal,
+    },
+  );
+  controller.abort();
+  await expect(running).resolves.toEqual({ status: 'cancelled' });
+  expect(fetchMock).toHaveBeenCalledOnce();
+});
+
+it('does not treat ordinary script error logs as a failed step', async () => {
+  const onLog = vi.fn();
+  const result = await executePostResponsePipeline(
+    {
+      steps: [
+        {
+          id: 'script',
+          name: '脚本',
+          type: 'script',
+          scriptCode: 'console.error("普通错误日志")',
+          enabled: true,
+          failurePolicy: 'abort',
+        },
+      ],
+    },
+    {
+      response: { status: 200, json: {}, text: '{}' },
+      securityValues: {},
+      onLog,
+    },
+  );
+  expect(onLog).toHaveBeenCalledWith(
+    expect.objectContaining({ status: 'log-error', content: expect.stringContaining('普通错误日志') }),
+  );
+  expect(result).toEqual({ status: 'completed' });
 });
 
 it('keeps HTTP metadata separate from JSON fields and supports nested arrays', async () => {
@@ -359,3 +681,221 @@ it.each(['', 'abc', '中文😀', 'a'.repeat(55), 'b'.repeat(64), 'c'.repeat(129
     expect(await computeAesCbc(input, key, iv)).toBe(expected);
   },
 );
+
+it('keeps a worker script error without a response as an execution error', async () => {
+  const result = await executePostResponsePipeline(
+    {
+      steps: [
+        {
+          id: 'script',
+          name: '脚本',
+          type: 'script',
+          scriptCode: 'throw Object.assign(new SyntaxError("语法错误"), { response: undefined });',
+          enabled: true,
+          failurePolicy: 'abort',
+        },
+      ],
+    },
+    { response: { status: 200, json: {}, text: '{}' }, onLog: vi.fn() },
+  );
+
+  expect(result.status).toBe('error');
+  expect(result.issue?.stepName).toBe('脚本');
+  expect(result.issue?.message).toBe('语法错误');
+  expect(result.issue?.expected).toBeUndefined();
+  expect(result.issue?.actual).toBeUndefined();
+});
+
+it('does not turn a cyclic flow value mismatch into an execution error', async () => {
+  const value: { self?: unknown } = {};
+  value.self = value;
+  const result = await executePostResponsePipeline(
+    {
+      steps: [
+        {
+          id: 'assert',
+          name: '流程值校验',
+          type: 'assert',
+          source: 'flow',
+          path: '$.value',
+          operator: 'equals',
+          expectedValue: '预期值',
+          enabled: true,
+          failurePolicy: 'abort',
+        },
+      ],
+    },
+    {
+      response: { status: 200, json: {}, text: '{}' },
+      runtime: { flow: { value }, variables: {}, results: {} },
+      onLog: vi.fn(),
+    },
+  );
+
+  expect(result.status).toBe('mismatch');
+  expect(result.issue?.expected).toBe('预期值');
+  expect(result.issue?.message).toContain('预期值');
+});
+
+it('keeps an unreported execution error above an earlier mismatch', async () => {
+  const error = new Error('执行日志异常');
+  let observedMismatch = false;
+  const result = await executePostResponsePipeline(
+    {
+      steps: [
+        {
+          id: 'unexpected',
+          name: '状态码校验',
+          type: 'assert',
+          source: 'response',
+          sourcePart: 'status',
+          operator: 'equals',
+          expectedValue: '201',
+          enabled: true,
+          failurePolicy: 'continue',
+        },
+        {
+          id: 'expected',
+          name: '后续校验',
+          type: 'assert',
+          source: 'response',
+          sourcePart: 'status',
+          operator: 'equals',
+          expectedValue: '200',
+          enabled: true,
+          failurePolicy: 'abort',
+        },
+      ],
+    },
+    {
+      response: { status: 200, json: {}, text: '{}' },
+      onLog: (entry) => {
+        if (observedMismatch) throw error;
+        if (entry.status === 'mismatch') observedMismatch = true;
+      },
+    },
+  );
+
+  expect(result.status).toBe('error');
+  expect(result.issue?.message).toBe('执行日志异常');
+  expect(result.otherIssueCount).toBe(1);
+});
+
+it.each(['$.token', '$.value'])(
+  'does not disclose credentials in a mismatch at %s',
+  async (path) => {
+    const credential = 'private-test-credential';
+    const onLog = vi.fn();
+    const result = await executePostResponsePipeline(
+      {
+        steps: [
+          {
+            id: 'assert',
+            name: '字段校验',
+            type: 'assert',
+            source: 'response',
+            path,
+            operator: 'equals',
+            expectedValue: 'different',
+            enabled: true,
+            failurePolicy: 'abort',
+          },
+        ],
+      },
+      {
+        response: { status: 200, json: { token: credential, value: credential }, text: '{}' },
+        securityValues: { Authorization: credential },
+        onLog,
+      },
+    );
+
+    expect(result.status).toBe('mismatch');
+    expect(JSON.stringify(result)).not.toContain(credential);
+    expect(onLog.mock.calls.map(([entry]) => entry.content).join('\n')).not.toContain(credential);
+  },
+);
+
+it.each([0, 200])(
+  'does not describe a script error carrying status %i as an HTTP mismatch',
+  async (status) => {
+    const result = await executePostResponsePipeline(
+      {
+        steps: [
+          {
+            id: 'script',
+            name: '脚本',
+            type: 'script',
+            enabled: true,
+            failurePolicy: 'abort',
+            scriptCode: `throw Object.assign(new Error("脚本异常"), { response: { status: ${status} } });`,
+          },
+        ],
+      },
+      { response: { status: 200, json: {}, text: '{}' }, onLog: vi.fn() },
+    );
+
+    expect(result.status).toBe('error');
+    expect(result.issue?.message).toBe('脚本异常');
+    expect(result.issue?.expected).toBeUndefined();
+    expect(result.issue?.actual).toBeUndefined();
+  },
+);
+
+it('keeps public HTTP status comparisons visible independently of credentials', async () => {
+  const result = await executePostResponsePipeline(
+    {
+      steps: [
+        {
+          id: 'assert',
+          name: '状态码校验',
+          type: 'assert',
+          source: 'response',
+          sourcePart: 'status',
+          operator: 'equals',
+          expectedValue: '201',
+          enabled: true,
+          failurePolicy: 'abort',
+        },
+      ],
+    },
+    {
+      response: { status: 200, json: {}, text: '{}' },
+      securityValues: { ApiKey: '201' },
+      onLog: vi.fn(),
+    },
+  );
+
+  expect(result.status).toBe('mismatch');
+  expect(result.issue?.expected).toBe('201');
+  expect(result.issue?.actual).toBe('200');
+});
+
+it('preserves an unmet check when writing its display log fails', async () => {
+  const result = await executePostResponsePipeline(
+    {
+      steps: [
+        {
+          id: 'assert',
+          name: '状态码校验',
+          type: 'assert',
+          source: 'response',
+          sourcePart: 'status',
+          operator: 'equals',
+          expectedValue: '201',
+          enabled: true,
+          failurePolicy: 'abort',
+        },
+      ],
+    },
+    {
+      response: { status: 200, json: {}, text: '{}' },
+      onLog: () => {
+        throw new Error('日志写入异常');
+      },
+    },
+  );
+
+  expect(result.status).toBe('error');
+  expect(result.issue?.message).toBe('日志写入异常');
+  expect(result.otherIssueCount).toBe(1);
+});

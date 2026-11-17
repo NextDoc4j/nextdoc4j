@@ -108,6 +108,47 @@ export interface WorkflowRuntime {
   flow: Record<string, unknown>;
   results: Record<string, unknown>;
 }
+export type WorkflowStepOutcomeStatus = 'pass' | 'mismatch' | 'error' | 'skip';
+export interface WorkflowStepOutcome {
+  stepId: string;
+  name: string;
+  status: WorkflowStepOutcomeStatus;
+  /** Whether a successful step evaluated an explicit check. */
+  isCheck?: boolean;
+  /** Original rejection, used only to distinguish a reported stop from a new error. */
+  cause?: unknown;
+  message?: string;
+  expected?: string;
+  actual?: string;
+}
+export type PostResponseStatus =
+  | 'passed'
+  | 'mismatch'
+  | 'error'
+  | 'completed'
+  | 'skipped'
+  | 'cancelled';
+export interface PostResponseIssue {
+  stepName: string;
+  message: string;
+  expected?: string;
+  actual?: string;
+}
+export interface PostResponseResult {
+  status: PostResponseStatus;
+  /** First mismatch or execution error, shown in priority order. */
+  issue?: PostResponseIssue;
+  /** Additional mismatches and execution errors beyond the first issue. */
+  otherIssueCount?: number;
+  /** Checks that actually ran and matched their expectations. */
+  passedChecks?: number;
+  /** Automatic steps skipped by their condition. */
+  skippedSteps?: number;
+  /** A failure policy stopped the remaining steps. */
+  halted?: boolean;
+  /** Cancellation ended the run after the recorded issue. */
+  cancelled?: boolean;
+}
 export interface WorkflowContext {
   body: string;
   bodyKind?: string;
@@ -131,6 +172,7 @@ export interface WorkflowContext {
   manualStepId?: string;
   signal?: AbortSignal;
   onLog: (entry: ConsoleLogEntry) => void;
+  onStepOutcome?: (outcome: WorkflowStepOutcome) => void;
   onSecurityValuesChange?: (values: Record<string, string>) => void;
   setBody: (body: string) => void;
   setHeaders: (headers: DebugParameter[]) => void;
@@ -144,7 +186,7 @@ export interface ConsoleLogEntry {
   category: string;
   content: string;
   phase: 'assert' | 'net' | 'post' | 'pre';
-  status?: 'fail' | 'info' | 'pass' | 'skip';
+  status?: 'error' | 'info' | 'log-error' | 'mismatch' | 'pass' | 'skip';
   time: string;
 }
 export const workflowStepLabels: Record<WorkflowStepType, string> = {
@@ -168,6 +210,12 @@ export const canRunWorkflowStepManually = (step: WorkflowStep): boolean => {
   if (step.type === 'write') return step.targetType === 'variable' || step.targetType === 'flow';
   return true;
 };
+/** Checks whether a phase has at least one enabled step that runs with the main request.
+ * @param config Phase steps and their execution triggers.
+ * @returns True when the main send will execute automatic steps for this phase.
+ */
+export const hasAutomaticWorkflowSteps = (config: PrePostPhaseConfig): boolean =>
+  config.steps.some((step) => step.enabled && step.trigger !== 'manual');
 /** Creates one enabled step with phase-appropriate defaults.
  * @param type Requested operation.
  * @param phase Owning phase.
