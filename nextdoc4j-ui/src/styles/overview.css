@@ -83,7 +83,20 @@
   font-weight: 700;
 }
 .legacy-overview__stats strong {
-  font-variant-numeric: tabular-nums;
+  display: inline-flex;
+  align-items: center;
+  /* 与方法名共用字体和字重，数字和字母才会使用同一套字形垂直度量 */
+  font-family: var(--font-mono);
+  font-weight: 700;
+}
+/* 当前 12.5px 字号下，默认 1.5em 字面产生小数位移，静止数字可能低一个设备像素；
+   字面高度取整为 18px，使静止位移落在整数 CSS 像素上，保留滚动过程的连续动效。 */
+.legacy-overview__stats [data-slot='animated-counter-digit'] {
+  height: 18px !important;
+  line-height: 18px !important;
+}
+.legacy-overview__stats [data-slot='animated-counter-digit'] [data-digit] {
+  height: 18px !important;
 }
 .legacy-overview__toolbar {
   display: flex;
