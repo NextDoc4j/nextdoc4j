@@ -68,14 +68,38 @@ function makeTranslate(x: number, y: number) {
   return 'translate(' + x + 'px, ' + y + 'px)';
 }
 
+// Closes the rail in a single task. The closing options stay rendered for the
+// fade (see ::details-content in home.css), so inert must flip synchronously
+// with the open attribute: the toggle event only arrives in a later task, and
+// a fast Tab in between would otherwise move focus into the collapsing links.
+// Focus inside the options returns to the summary — inert blurs a focused
+// option, and without this the next Tab would restart from the page top.
+// The containment read happens before inert is set: an engine that blurs an
+// inert subtree's focused element synchronously would otherwise report the
+// focus as already outside and skip the return to the summary.
+function closeDemoRail(rail: HTMLDetailsElement) {
+  const list = rail.querySelector<HTMLElement>('.demo-rail-details');
+  if (!list) return;
+  const focusInside = list.contains(document.activeElement);
+  list.inert = true;
+  rail.open = false;
+  if (focusInside) {
+    rail.querySelector<HTMLElement>('summary')?.focus();
+  }
+}
+
 export function HomePage() {
   const [studioTab, setStudioTab] = useState<(typeof studioPreviews)[number]['id']>('overview');
   const [cardTransform, setCardTransform] = useState('perspective(1000px) rotateX(0deg) rotateY(0deg)');
   const [glareStyle, setGlareStyle] = useState('none');
   const [tilt, setTilt] = useState({ x: 0, y: 0 });
-  const [isDemoMenuOpen, setIsDemoMenuOpen] = useState(false);
+  // The demo rail is a native <details> element: it toggles without any
+  // JavaScript, so a click before hydration finishes is never lost. The demo
+  // links carry no explicit tabIndex: a closed <details> already removes its
+  // content from the tab order natively, and a hard-coded tabIndex={-1} would
+  // strand keyboard users when the rail was opened before hydration.
   const stageRef = useRef<HTMLDivElement>(null);
-  const demoMenuRef = useRef<HTMLDivElement>(null);
+  const demoMenuRef = useRef<HTMLDetailsElement>(null);
   const animationFrameRef = useRef<number | null>(null);
   const draggingRef = useRef(false);
   const currentPreview = studioPreviews.find((preview) => preview.id === studioTab) ?? studioPreviews[0];
@@ -87,24 +111,69 @@ export function HomePage() {
   }, []);
 
   useEffect(() => {
-    if (!isDemoMenuOpen) return;
+    const rail = demoMenuRef.current;
+    if (!rail) return;
+
+    const syncInertState = () => {
+      const list = rail.querySelector('.demo-rail-details');
+      // While the rail closes, the options stay rendered for a moment so the
+      // fade can play (see ::details-content in home.css, which only applies
+      // once this effect has run). inert removes them from the tab order and
+      // hit-testing the instant closing starts. Never rendered into SSR
+      // markup, so pre-hydration behavior stays untouched.
+      if (list instanceof HTMLElement) list.inert = !rail.open;
+    };
+    // The close fade keeps the closing content rendered: it is only safe
+    // because inert above takes it out of the tab order from here on. Before
+    // this class exists (scripts disabled or hydration unfinished) the
+    // content-visibility transition does not apply, so a closing rail hides
+    // its links in the same frame they leave the tab order.
+    rail.classList.add('demo-rail-js');
+    // Sync once on mount: the rail may already be open if it was toggled
+    // before hydration finished, and that toggle event fired before this
+    // listener existed.
+    syncInertState();
+    rail.addEventListener('toggle', syncInertState);
+    // The toggle event is dispatched in a follow-up task tens of milliseconds
+    // after the keypress that closes the rail. A fast Tab in between would
+    // otherwise move focus into options that are still rendered for the close
+    // fade. Clicking the summary (mouse or keyboard activation) bubbles a
+    // click event before the activation behavior flips the open attribute, so
+    // applying the post-flip inert state here happens in the same task as the
+    // flip itself and leaves no focusable window. The toggle listener above
+    // covers open changes that are not summary clicks.
+    const syncSummaryClick = (event: Event) => {
+      const list = rail.querySelector('.demo-rail-details');
+      if (!(list instanceof HTMLElement)) return;
+      const target = event.target;
+      if (target instanceof Node && rail.querySelector('summary')?.contains(target)) {
+        list.inert = rail.open;
+      }
+    };
+    rail.addEventListener('click', syncSummaryClick);
+
     const closeOnOutsidePointer = (event: PointerEvent) => {
-      if (!(event.target instanceof Node) || !demoMenuRef.current?.contains(event.target)) {
-        setIsDemoMenuOpen(false);
+      if (rail.open && (!(event.target instanceof Node) || !rail.contains(event.target))) {
+        closeDemoRail(rail);
       }
     };
     const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        setIsDemoMenuOpen(false);
+      if (event.key === 'Escape' && rail.open) {
+        closeDemoRail(rail);
       }
     };
     document.addEventListener('pointerdown', closeOnOutsidePointer);
     document.addEventListener('keydown', closeOnEscape);
     return () => {
+      rail.removeEventListener('toggle', syncInertState);
+      rail.removeEventListener('click', syncSummaryClick);
       document.removeEventListener('pointerdown', closeOnOutsidePointer);
       document.removeEventListener('keydown', closeOnEscape);
+      // Symmetric with the class add above: without the listeners there is no
+      // inert coverage, so the close fade must not keep content rendered.
+      rail.classList.remove('demo-rail-js');
     };
-  }, [isDemoMenuOpen]);
+  }, []);
 
   const onStageMouseMove = (event: MouseEvent<HTMLDivElement>) => {
     if (draggingRef.current || !stageRef.current) return;
@@ -165,29 +234,18 @@ export function HomePage() {
                 <span>快速上手</span>
                 <Icon name="arrow-right" size={14} />
               </Link>
-              <div
+              <details
                 className="demo-rail"
                 ref={demoMenuRef}
-                data-open={isDemoMenuOpen}
                 title="在线功能演示"
               >
-                <button
-                  className="demo-rail-trigger"
-                  type="button"
-                  aria-expanded={isDemoMenuOpen}
-                  aria-haspopup="menu"
-                  aria-controls="nextdoc4j-demo-rail"
-                  aria-label={isDemoMenuOpen ? '收起在线功能演示' : '展开在线功能演示'}
-                  onClick={() => setIsDemoMenuOpen((open) => !open)}
-                >
+                <summary className="demo-rail-trigger">
                   <Icon name="play" size={14} />
                   <span>在线演示</span>
-                </button>
+                </summary>
                 <div
                   id="nextdoc4j-demo-rail"
                   className="demo-rail-details"
-                  aria-hidden={!isDemoMenuOpen}
-                  role="menu"
                   aria-label="在线功能演示"
                 >
                   {demoOptions.map((demo) => (
@@ -197,16 +255,22 @@ export function HomePage() {
                       href={demo.url}
                       target="_blank"
                       rel="noopener noreferrer"
-                      role="menuitem"
-                      tabIndex={isDemoMenuOpen ? 0 : -1}
-                      onClick={() => setIsDemoMenuOpen(false)}
+                      onClick={(event) => {
+                        const rail = event.currentTarget.closest('details');
+                        // Deferred out of the activation task: mutating inert,
+                        // open and focus synchronously inside the click dispatch
+                        // races the browser's own link activation for keyboard
+                        // Enter. The menu is still open during the deferral, so
+                        // no Tab can leak into closing options in between.
+                        if (rail) setTimeout(() => closeDemoRail(rail), 0);
+                      }}
                     >
                       <span className="demo-rail-option-icon"><Icon name={demo.icon} size={13} /></span>
                       <span>{demo.title}</span>
                     </a>
                   ))}
                 </div>
-              </div>
+              </details>
             </div>
             <div className="hero-meta-strip">
               <span>JDK <strong>17+</strong></span>

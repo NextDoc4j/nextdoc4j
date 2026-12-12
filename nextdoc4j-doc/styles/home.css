@@ -1056,11 +1056,15 @@ html.dark {
     box-shadow 180ms ease;
 }
 
-.home-landing-page .demo-rail[data-open='true'] {
-  width: 286px;
+.home-landing-page .demo-rail[open] {
+  width: 288px;
   border-color: var(--color-fd-primary, var(--home-brand));
   background: var(--color-fd-card, var(--home-bg-surface));
   box-shadow: 0 8px 24px color-mix(in srgb, var(--color-fd-foreground, #0f172a) 12%, transparent);
+}
+
+.home-landing-page .demo-rail-trigger::-webkit-details-marker {
+  display: none;
 }
 
 .home-landing-page .demo-rail-trigger {
@@ -1072,7 +1076,8 @@ html.dark {
   width: 126px;
   height: 100%;
   padding: 0 16px;
-  border: 0;
+  cursor: pointer;
+  list-style-type: none;
   border-radius: inherit;
   color: var(--demo-rail-accent);
   background: transparent;
@@ -1089,14 +1094,42 @@ html.dark {
   transform: scale(0.92);
 }
 
+/* Chromium's internal ::details-content box sits between the <details> and the
+   option list. It must be the flexible item, otherwise it sizes to max-content
+   and the last option overflows the capsule. */
+.home-landing-page .demo-rail::details-content {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+}
+
+/* Transitioning content-visibility as a discrete property keeps the content
+   rendered long enough for the close fade to finish instead of vanishing the
+   moment [open] is removed. The transition is scoped to the closing state:
+   while it runs, Chromium treats the subtree as visibility-hidden, so an
+   unscoped transition would also suppress focus and hit-testing for the whole
+   opening animation — Tab would skip the links and programmatic focus would
+   no-op mid-animation. Opening flips content-visibility instantly with no
+   transition, so the links are focusable from the first frame; closing still
+   holds the rendered state for the fade. Rendered content stays focusable
+   though, so this only applies once hydration has added the demo-rail-js
+   class and the toggle listener keeps the list inert while it closes. Without
+   JavaScript (or before hydration) no transition applies: closing hides the
+   links in the same frame, which keeps them out of the tab order with no
+   script involved. */
+.home-landing-page .demo-rail-js:not([open])::details-content {
+  transition: content-visibility 320ms allow-discrete;
+}
+
 .home-landing-page .demo-rail-details {
   display: flex;
-  flex: 0 0 0;
+  flex: 1 1 0;
   align-items: center;
-  width: 0;
+  width: 100%;
   min-width: 0;
-  gap: 5px;
+  gap: 3px;
   overflow: hidden;
+  padding-right: 5px;
   opacity: 0;
   transform: translateX(-6px);
   pointer-events: none;
@@ -1105,10 +1138,7 @@ html.dark {
     transform 320ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-.home-landing-page .demo-rail[data-open='true'] .demo-rail-details {
-  flex: 1 1 auto;
-  width: auto;
-  padding-right: 7px;
+.home-landing-page .demo-rail[open] .demo-rail-details {
   opacity: 1;
   transform: translateX(0);
   pointer-events: auto;
@@ -1123,11 +1153,11 @@ html.dark {
   gap: 4px;
   min-width: 0;
   height: 29px;
-  padding: 0 7px;
+  padding: 0 5px;
   border: 1px solid transparent;
   border-radius: 9px;
   color: var(--color-fd-muted-foreground, var(--home-text-secondary));
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 700;
   text-decoration: none;
   white-space: nowrap;
@@ -1167,8 +1197,8 @@ html.dark {
     align-self: center;
   }
 
-  .home-landing-page .demo-rail[data-open='true'] {
-    width: min(286px, calc(100vw - 32px));
+  .home-landing-page .demo-rail[open] {
+    width: min(288px, calc(100vw - 32px));
   }
 }
 
