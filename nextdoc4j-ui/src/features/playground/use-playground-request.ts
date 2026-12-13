@@ -1,4 +1,12 @@
-import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type Dispatch,
+  type SetStateAction,
+} from 'react';
 import { getApiBase } from '../../lib/http';
 import type { ApiOperation, OpenApiDocument } from '../../types/openapi';
 import { toPrettyJson } from '../openapi/utils';
@@ -25,7 +33,25 @@ import {
   canApplyBrowserCookies,
   createBrowserCookies,
 } from './request';
+import {
+  collectAuthSecrets,
+  hasDebugResponseContent,
+  mergeAuthSecrets,
+  type AuthSecrets,
+  type DebugResponseCache,
+  type RequestSnapshot,
+} from './response-cache';
+import {
+  clearPersistentDebugResponse,
+  hasPersistentDebugResponse,
+  readPersistentDebugGeneration,
+  readPersistentDebugResponse,
+  writePersistentDebugResponse,
+} from '../workspace/storage/operation-cache';
+import type { ClearGeneration } from '../workspace/storage/records';
+import { flushPending, reportPersistenceFailure } from '../workspace/storage/repository';
 import { consumeSseStream, parseDebugResponse } from './response';
+import { processResponseJson } from './response-processing';
 import {
   formatBytes,
   formatResponseSource,
@@ -40,17 +66,28 @@ import { SseBuffer } from './sse-buffer';
 import type { DebugBodyKind, DebugFileField, DebugParameter, SseEvent } from './types';
 import { readWorkflowSession, writeWorkflowSession } from './workflow-session';
 
-interface RequestSnapshot {
-  body: string;
-  contentType: string;
-  cookies: DebugParameter[];
-  headers: Array<[string, string]>;
-  method: string;
-  sentAt: string;
-  url: string;
-}
+export type { RequestSnapshot } from './response-cache';
+
+export type PlaygroundRequestControls = ReturnType<typeof usePlaygroundRequest>;
 
 type ResponseTab = 'headers' | 'request' | 'response' | 'console';
+
+/** Writes one display snapshot into the repository unless caching is off or nothing exists yet.
+ * @param entry Latest panel state plus the cache switch, session key and streaming flag.
+ * @returns Nothing; streaming panels wait for the final write after the stream ends.
+ */
+const persistPanelSnapshot = (entry: {
+  cache: DebugResponseCache | undefined;
+  enabled: boolean;
+  generation: ClearGeneration | undefined;
+  sessionKey: string;
+  streaming: boolean;
+}) => {
+  if (!entry.cache || !entry.enabled || entry.streaming) return;
+  // Only meaningful content is ever mirrored; resetResponse clears the record explicitly.
+  if (!hasDebugResponseContent(entry.cache)) return;
+  writePersistentDebugResponse(entry.sessionKey, entry.cache, entry.generation);
+};
 
 interface Inputs {
   request: {
@@ -96,6 +133,8 @@ interface Inputs {
   excludedParameters: { in: 'header' | 'query' | 'cookie'; name: string }[];
   postResponseConfig: PrePostPhaseConfig;
   settingsOpen: boolean;
+  sessionKey: string;
+  debugCacheEnabled: boolean;
 }
 /** Owns PlaygroundRequest state and lifecycle for its caller.
  * @param input Explicit domain inputs and callbacks.
@@ -134,49 +173,221 @@ export function usePlaygroundRequest({
   excludedParameters,
   postResponseConfig,
   settingsOpen,
+  sessionKey,
+  debugCacheEnabled,
 }: Inputs) {
-  const [responseText, setResponseText] = useState('');
-  const [responseRawText, setResponseRawText] = useState('');
-  const [responseJson, setResponseJson] = useState<unknown>();
-  const [responseLimited, setResponseLimited] = useState(false);
+  // Restoration mirrors the request draft: one repository read per mount, only while caching is on.
+  const restoredResponse = useMemo(
+    () => (debugCacheEnabled ? readPersistentDebugResponse(sessionKey) : undefined),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  );
+  const [responseText, setResponseText] = useState(() => restoredResponse?.text ?? '');
+  const [responseRawText, setResponseRawText] = useState(() => restoredResponse?.rawText ?? '');
+  const [responseJson, setResponseJson] = useState<unknown>(() => restoredResponse?.json);
+  const [responseLimited, setResponseLimited] = useState(() => restoredResponse?.limited ?? false);
   const [formattingResponse, setFormattingResponse] = useState(false);
-  const [responseHeaders, setResponseHeaders] = useState<Array<[string, string]>>([]);
-  const [responseMetrics, setResponseMetrics] = useState<ResponseMetrics>();
-  const [responseError, setResponseError] = useState('');
-  const [sseEvents, setSseEvents] = useState<SseEvent[]>([]);
-  const [sseDropped, setSseDropped] = useState(0);
+  const [responseHeaders, setResponseHeaders] = useState<Array<[string, string]>>(
+    () => restoredResponse?.headers ?? [],
+  );
+  const [responseMetrics, setResponseMetrics] = useState<ResponseMetrics | undefined>(
+    () => restoredResponse?.metrics,
+  );
+  const [responseError, setResponseError] = useState(() => restoredResponse?.error ?? '');
+  const [sseEvents, setSseEvents] = useState<SseEvent[]>(() => restoredResponse?.sseEvents ?? []);
+  const [sseDropped, setSseDropped] = useState(() => restoredResponse?.sseDropped ?? 0);
   const [sending, setSending] = useState(false);
   const [streaming, setStreaming] = useState(false);
   const [postProcessing, setPostProcessing] = useState(false);
-  const [postResult, setPostResult] = useState<PostResponseResult>();
-  const [sentRequest, setSentRequest] = useState<RequestSnapshot>();
+  const [postResult, setPostResult] = useState<PostResponseResult | undefined>(
+    () => restoredResponse?.postResult,
+  );
+  const [sentRequest, setSentRequest] = useState<RequestSnapshot | undefined>(
+    () => restoredResponse?.sentRequest,
+  );
   const activeRequestRef = useRef<AbortController | undefined>(undefined);
   const requestTimerRef = useRef<number | undefined>(undefined);
   const previewController = useRef<AbortController | undefined>(undefined);
+  // Credentials entered before the request is built, used to redact everything that persists.
+  const authSecretsRef = useRef<AuthSecrets>({ hasShortCredentials: false, redactable: [] });
+  // Whether the asynchronous large-JSON restore is still running; false once parsing settled.
+  // Seeding from the restored snapshot keeps the very first mirror write marked: the layout
+  // mirror runs before the passive scheduling effect on mount, so it would otherwise strip
+  // the jsonParsed marker before the worker parse even starts.
+  const restoreJsonPendingRef = useRef(
+    Boolean(
+      restoredResponse?.jsonParsed &&
+      restoredResponse.json === undefined &&
+      restoredResponse.rawText,
+    ),
+  );
+  const errorFromScriptRef = useRef(false);
+  // Latest unpublished stream contents so switching away mid-batch loses no events.
+  const streamSnapshotRef = useRef<
+    (() => { dropped: number; events: SseEvent[]; raw: string }) | undefined
+  >(undefined);
+  const restoreJsonTokenRef = useRef(0);
+  const snapshotGenerationRef = useRef<ClearGeneration | undefined>(
+    readPersistentDebugGeneration(sessionKey),
+  );
+  const resetScopeRef = useRef(`${operation.method} ${operation.path} ${workflowScope}`);
   useEffect(() => {
-    setSending(false);
-    setStreaming(false);
-    setPostProcessing(false);
-    setPostResult(undefined);
-    setFormattingResponse(false);
-    setResponseText('');
-    setResponseRawText('');
-    setResponseJson(undefined);
-    setResponseMetrics(undefined);
-    setResponseHeaders([]);
-    setResponseError('');
-    setResponseLimited(false);
-    setSseEvents([]);
-    setSseDropped(0);
-    setSentRequest(undefined);
+    const scope = `${operation.method} ${operation.path} ${workflowScope}`;
+    // State initializers already restored this operation on mount; only a real scope change resets.
+    if (resetScopeRef.current !== scope) {
+      restoreJsonTokenRef.current += 1;
+      restoreJsonPendingRef.current = false;
+      authSecretsRef.current = { hasShortCredentials: false, redactable: [] };
+      errorFromScriptRef.current = false;
+      streamSnapshotRef.current = undefined;
+      setSending(false);
+      setStreaming(false);
+      setPostProcessing(false);
+      setPostResult(undefined);
+      setFormattingResponse(false);
+      setResponseText('');
+      setResponseRawText('');
+      setResponseJson(undefined);
+      setResponseMetrics(undefined);
+      setResponseHeaders([]);
+      setResponseError('');
+      setResponseLimited(false);
+      setSseEvents([]);
+      setSseDropped(0);
+      setSentRequest(undefined);
+    }
+    resetScopeRef.current = scope;
     return () => {
       window.clearTimeout(requestTimerRef.current);
       activeRequestRef.current?.abort();
       activeRequestRef.current = undefined;
       previewController.current?.abort();
       previewController.current = undefined;
+      // Unmounting or switching interfaces invalidates any restored-JSON parse still in flight,
+      // so its late success or failure can neither write the cache nor update state afterwards.
+      restoreJsonTokenRef.current += 1;
     };
   }, [operation.method, operation.path, workflowScope]);
+  const latestWriteRef = useRef({
+    cache: undefined as DebugResponseCache | undefined,
+    enabled: debugCacheEnabled,
+    generation: snapshotGenerationRef.current,
+    sessionKey,
+    streaming,
+  });
+  useLayoutEffect(() => {
+    const cache: DebugResponseCache = {
+      authSecrets: authSecretsRef.current,
+      error: responseError,
+      errorFromScript: errorFromScriptRef.current,
+      headers: responseHeaders,
+      json: responseJson,
+      // A restored large JSON stays marked while its asynchronous parse is pending so mirror
+      // and unmount writes can never strip the marker the remount parse relies on; send and
+      // reset clear the pending flag together with the token invalidation.
+      jsonParsed: responseJson !== undefined || restoreJsonPendingRef.current ? true : undefined,
+      limited: responseLimited,
+      metrics: responseMetrics,
+      postResult,
+      rawText: responseRawText,
+      sentRequest,
+      sseDropped,
+      sseEvents,
+      text: responseText,
+    };
+    latestWriteRef.current = {
+      cache,
+      enabled: debugCacheEnabled,
+      generation: snapshotGenerationRef.current,
+      sessionKey,
+      streaming,
+    };
+    persistPanelSnapshot(latestWriteRef.current);
+  });
+  useEffect(
+    () => () => {
+      // Leaving the interface or closing its tab persists the final state once, even mid-stream.
+      const entry = { ...latestWriteRef.current, streaming: false };
+      const streamSnapshot = streamSnapshotRef.current?.();
+      if (entry.cache && streamSnapshot)
+        entry.cache = {
+          ...entry.cache,
+          rawText: streamSnapshot.raw,
+          sseDropped: streamSnapshot.dropped,
+          sseEvents: streamSnapshot.events,
+        };
+      persistPanelSnapshot(entry);
+    },
+    [],
+  );
+
+  /** Parses a restored large JSON response without blocking rendering.
+   * @param snapshot Restored snapshot whose json stayed unparsed because of its size.
+   * @returns Nothing; fills the JSON view later unless the panel moved on meanwhile.
+   */
+  const scheduleRestoredJsonParse = (snapshot: DebugResponseCache) => {
+    if (!snapshot.jsonParsed || snapshot.json !== undefined || !snapshot.rawText) return;
+    restoreJsonTokenRef.current += 1;
+    const token = restoreJsonTokenRef.current;
+    restoreJsonPendingRef.current = true;
+    const controller = new AbortController();
+    void processResponseJson(snapshot.rawText, controller.signal).then(
+      (value) => {
+        if (token !== restoreJsonTokenRef.current) return;
+        restoreJsonPendingRef.current = false;
+        setResponseJson(value);
+      },
+      // A record damaged in storage simply stays on its text display. Because failure triggers
+      // no re-render, the mirrored cache and the persisted record still carry the jsonParsed
+      // marker of the pending parse; both are corrected synchronously so leaving the interface
+      // or refreshing the page cannot revive them into an endless parse loop.
+      () => {
+        if (token !== restoreJsonTokenRef.current) return;
+        restoreJsonPendingRef.current = false;
+        const latest = latestWriteRef.current;
+        if (!latest.cache) return;
+        latestWriteRef.current = {
+          ...latest,
+          cache: { ...latest.cache, jsonParsed: undefined },
+        };
+        persistPanelSnapshot(latestWriteRef.current);
+        // The correction must be committed before the user can leave or refresh, so the write
+        // queue is flushed now instead of waiting for its 150 ms timer or the page-hide flush.
+        void flushPending().catch(reportPersistenceFailure);
+      },
+    );
+  };
+  useEffect(() => {
+    // Mount restoration defers its large JSON parse exactly like a fresh response would.
+    if (restoredResponse) scheduleRestoredJsonParse(restoredResponse);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  const restoreAppliedRef = useRef(Boolean(restoredResponse));
+  useEffect(() => {
+    // Enabling the cache later restores the persisted response only while the panel is untouched.
+    if (!debugCacheEnabled) {
+      restoreAppliedRef.current = false;
+      return;
+    }
+    if (restoreAppliedRef.current) return;
+    restoreAppliedRef.current = true;
+    if (activeRequestRef.current) return;
+    const snapshot = readPersistentDebugResponse(sessionKey);
+    if (!hasDebugResponseContent(snapshot)) return;
+    snapshotGenerationRef.current = readPersistentDebugGeneration(sessionKey);
+    setResponseText(snapshot!.text);
+    setResponseRawText(snapshot!.rawText);
+    setResponseJson(snapshot!.json);
+    setResponseLimited(snapshot!.limited);
+    setResponseHeaders(snapshot!.headers);
+    setResponseMetrics(snapshot!.metrics);
+    setResponseError(snapshot!.error);
+    setSseEvents(snapshot!.sseEvents);
+    setSseDropped(snapshot!.sseDropped);
+    setPostResult(snapshot!.postResult);
+    setSentRequest(snapshot!.sentRequest);
+    scheduleRestoredJsonParse(snapshot!);
+  }, [debugCacheEnabled, sessionKey]);
   useEffect(() => () => previewController.current?.abort(), [responseRawText]);
   /**
    * Applies editable Cookies within browser same-origin constraints.
@@ -357,6 +568,25 @@ export function usePlaygroundRequest({
       return;
     }
 
+    // The previous response stops being the current result the moment a new request starts;
+    // the record is cleared up front so an interrupted send cannot revive it.
+    if (hasPersistentDebugResponse(sessionKey)) clearPersistentDebugResponse(sessionKey);
+    snapshotGenerationRef.current = readPersistentDebugGeneration(sessionKey);
+    restoreJsonTokenRef.current += 1;
+    restoreJsonPendingRef.current = false;
+    // Invalidating the latest mirror entry synchronously keeps a same-batch unmount from
+    // writing the snapshot this send is invalidating back into the persistent record.
+    latestWriteRef.current = { ...latestWriteRef.current, cache: undefined };
+    authSecretsRef.current = collectAuthSecrets({
+      cookies: request.cookies,
+      headers: [...request.headers.entries()],
+      queryParams: effectiveQuery.map((item) => [item.name, item.value] as const),
+      schemes: securitySchemes,
+      securityValues,
+    });
+    errorFromScriptRef.current = false;
+    streamSnapshotRef.current = undefined;
+
     setResponseTab('response');
     previewController.current?.abort();
     setFormattingResponse(false);
@@ -396,9 +626,12 @@ export function usePlaygroundRequest({
     let activeUrlEncodedFields = urlEncodedFields;
     let activeCookies = request.cookies;
     let activeSecurityValues = securityValues;
+    // Errors raised while a pre or post pipeline executes can quote arbitrary script output.
+    let pipelinePhase: 'post-response' | 'pre-request' | undefined;
 
     try {
       if (preRequestConfig.steps.some((step) => step.enabled)) {
+        pipelinePhase = 'pre-request';
         const pipelineRes = await executePreRequestPipeline(preRequestConfig, {
           apiBase: getApiBase(),
           body: activeBody,
@@ -447,6 +680,7 @@ export function usePlaygroundRequest({
         activeUrlEncodedFields = pipelineRes.urlEncodedFields;
         activeCookies = pipelineRes.cookies;
         activeSecurityValues = pipelineRes.securityValues ?? securityValues;
+        pipelinePhase = undefined;
       }
 
       if (bodyKind === 'json') {
@@ -498,6 +732,18 @@ export function usePlaygroundRequest({
       const preparationStarted = performance.now();
       const snapshot = createSnapshot(actualRequest);
       const preparation = performance.now() - preparationStarted;
+      // The final wire request can carry credentials scripts injected or schemes applied;
+      // redaction covers the union of the input-side and the final-request secrets.
+      authSecretsRef.current = mergeAuthSecrets(
+        authSecretsRef.current,
+        collectAuthSecrets({
+          cookies: actualRequest.cookies,
+          headers: [...actualRequest.headers.entries()],
+          queryParams: [...actualRequest.url.searchParams.entries()],
+          schemes: securitySchemes,
+          securityValues: activeSecurityValues,
+        }),
+      );
       setSentRequest(snapshot);
 
       const startedAt = performance.now();
@@ -567,6 +813,11 @@ export function usePlaygroundRequest({
             responseBodySize: snapshot.bytes,
           });
         };
+        // The unmount persist reads events through this provider so nothing unpublished is lost.
+        streamSnapshotRef.current = () => {
+          const snapshot = buffer.snapshot();
+          return { dropped: snapshot.dropped, events: snapshot.events, raw: snapshot.raw };
+        };
         try {
           await consumeSseStream(fetchResponse, (event) => {
             if (activeRequestRef.current !== nextController) return;
@@ -630,6 +881,7 @@ export function usePlaygroundRequest({
 
       if (hasAutomaticWorkflowSteps(postResponseConfig)) {
         setPostProcessing(true);
+        pipelinePhase = 'post-response';
         const result = await executePostResponsePipeline(postResponseConfig, {
           runtime,
           body: activeBody,
@@ -666,12 +918,14 @@ export function usePlaygroundRequest({
           securityValues: activeSecurityValues,
           signal: nextController.signal,
         });
+        pipelinePhase = undefined;
         if (activeRequestRef.current !== nextController) return;
         setPostResult(result);
         setPostProcessing(false);
       }
     } catch (error) {
       if (activeRequestRef.current !== nextController) return;
+      errorFromScriptRef.current = pipelinePhase !== undefined;
       const message = nextController.signal.aborted
         ? `请求已取消或超过 ${timeoutSeconds} 秒超时`
         : error instanceof Error
@@ -710,11 +964,47 @@ export function usePlaygroundRequest({
     return () => globalThis.document.removeEventListener('keydown', shortcut);
   });
 
+  /** Cancels any active request and restores the untouched panel state.
+   * @param None; aborts in-flight work so stale callbacks can no longer write results or cache.
+   * @returns Nothing; the mirroring effect records the empty result afterwards.
+   */
+  const resetResponse = () => {
+    window.clearTimeout(requestTimerRef.current);
+    activeRequestRef.current?.abort();
+    activeRequestRef.current = undefined;
+    if (debugCacheEnabled && hasPersistentDebugResponse(sessionKey))
+      clearPersistentDebugResponse(sessionKey);
+    restoreJsonTokenRef.current += 1;
+    restoreJsonPendingRef.current = false;
+    // Same-batch invalidation mirrors send(): an unmount right after resetting must not
+    // resurrect the cleared snapshot through the stale latest-write entry.
+    latestWriteRef.current = { ...latestWriteRef.current, cache: undefined };
+    authSecretsRef.current = { hasShortCredentials: false, redactable: [] };
+    errorFromScriptRef.current = false;
+    streamSnapshotRef.current = undefined;
+    setSending(false);
+    setStreaming(false);
+    setPostProcessing(false);
+    setPostResult(undefined);
+    setFormattingResponse(false);
+    setResponseText('');
+    setResponseRawText('');
+    setResponseJson(undefined);
+    setResponseMetrics(undefined);
+    setResponseHeaders([]);
+    setResponseError('');
+    setResponseLimited(false);
+    setSseEvents([]);
+    setSseDropped(0);
+    setSentRequest(undefined);
+  };
+
   return {
     send,
     runManualStep,
     saveFlow,
     downloadBlob,
+    resetResponse,
     responseText,
     responseRawText,
     responseJson,

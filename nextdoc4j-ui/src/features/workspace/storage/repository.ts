@@ -24,9 +24,11 @@ const drafts = new Map<string, DebugDraftRecord>();
 const generations = new Map<string, ClearGeneration>();
 const loadedOperations = new Set<string>();
 const pending = new Map<string, PendingWrite>();
+const inflightWrites = new Map<PendingWrite, Promise<void>>();
 const preparing = new Map<string, Promise<void>>();
 let timer: ReturnType<typeof setTimeout> | undefined;
 let flushing: Promise<void> | undefined;
+let flushHalted = false;
 let failure = '';
 const listeners = new Set<() => void>();
 
@@ -198,7 +200,97 @@ const enqueue = (write: PendingWrite) => {
     }, 150);
 };
 
-/** Commits pending fields in serial transactions, preserving them in memory on failure.
+/** Commits one queued write inside its own transaction, independent of earlier completions.
+ * @param write Queued identity and field patch captured when the transaction is created.
+ * @returns Completion after this write commits; rejects without discarding failed items.
+ */
+const commitPendingWrite = async (write: PendingWrite): Promise<void> => {
+  const key = `${write.store}:${keyOf(write.identity)}`;
+  try {
+    if (write.store !== 'workspaces' && !loadedOperations.has(keyOf(write.identity))) {
+      throw new Error('接口缓存尚未成功读取，当前输入保留在内存中，请重试保存');
+    }
+    const accepted = await workspaceTransaction<boolean>(
+      [write.store, 'metadata'],
+      'readwrite',
+      (tx, result) => {
+        /** Reads and merges one record within the same write transaction.
+         * @param None; uses the queued identity and field patch.
+         * @returns Nothing; schedules the record write before transaction completion.
+         */
+        const commit = () => {
+          const store = tx.objectStore(write.store);
+          const request = store.get(identityKey(write.identity));
+          request.onsuccess = () => {
+            const current = request.result as UserRecord | undefined;
+            if (current && current.schemaVersion !== 1) {
+              tx.abort();
+              return;
+            }
+            const defaults =
+              write.store === 'operationStates'
+                ? { detailByDocument: {} }
+                : write.store === 'debugDrafts'
+                  ? { bodies: {} }
+                  : {};
+            const merged = mergePatch(current ?? {}, write.patch);
+            delete merged.removedOverrides;
+            for (const [field, value] of Object.entries(merged))
+              if (value === undefined) delete merged[field as keyof typeof merged];
+            store.put({
+              ...defaults,
+              ...merged,
+              ...write.identity,
+              schemaVersion: 1,
+              revision: (current?.revision ?? 0) + 1,
+              updatedAt: Date.now(),
+            });
+            result(true);
+          };
+        };
+        if (write.store === 'debugDrafts')
+          readGenerations(tx, write.identity as OperationIdentity, (value) => {
+            if (!sameGeneration(write.generation, value)) {
+              result(false);
+              return;
+            }
+            commit();
+          });
+        else commit();
+      },
+    );
+    if (!accepted) {
+      drafts.delete(keyOf(write.identity));
+      generations.delete(keyOf(write.identity));
+      loadedOperations.delete(keyOf(write.identity));
+      reportPersistenceFailure(new Error('该接口缓存已在其他页面清理，请重新打开接口后继续保存'));
+    }
+    if (pending.get(key) === write) pending.delete(key);
+    releaseInactiveOperations();
+  } catch (error) {
+    reportPersistenceFailure(error);
+    throw error;
+  }
+};
+
+/** Starts write transactions for queued entries that no transaction was created for yet.
+ * @param None; iterates the insertion-ordered pending queue.
+ * @returns Nothing; because every write transaction covers the shared metadata store,
+ * IndexedDB serializes them exactly in creation order, matching the pending queue order.
+ */
+const schedulePendingWrites = () => {
+  if (flushHalted) return;
+  for (const write of pending.values()) {
+    if (inflightWrites.has(write)) continue;
+    const task = commitPendingWrite(write);
+    inflightWrites.set(write, task);
+    // Rejections are consumed by the drain loop; the catch attached here only guarantees
+    // that no transaction failure is ever reported as an unhandled rejection.
+    void task.catch(() => undefined);
+  }
+};
+
+/** Commits pending fields in transactions serialized by IndexedDB creation order, preserving them in memory on failure.
  * @param None; drains all currently queued workspace changes.
  * @returns Completion after committed writes; rejects without discarding failed items.
  */
@@ -207,85 +299,44 @@ export const flushPending = async (): Promise<void> => {
     clearTimeout(timer);
     timer = undefined;
   }
+  schedulePendingWrites();
   if (flushing) {
     await flushing;
-    if (pending.size) await flushPending();
     return;
   }
+  flushHalted = false;
   flushing = (async () => {
-    while (pending.size) {
-      const [key, write] = pending.entries().next().value!;
-      try {
-        if (write.store !== 'workspaces' && !loadedOperations.has(keyOf(write.identity))) {
-          throw new Error('接口缓存尚未成功读取，当前输入保留在内存中，请重试保存');
+    let firstFailure: unknown;
+    let hasFailure = false;
+    for (;;) {
+      const writes = [...inflightWrites.entries()];
+      // Unhalted flushes keep queued writes inflight, so an empty set means draining is done;
+      // after a failure halted scheduling, retained pending entries intentionally stay queued
+      // for a later retry and the loop ends as soon as the last started transaction settles.
+      if (!writes.length) break;
+      const outcomes = await Promise.allSettled(writes.map(([, task]) => task));
+      outcomes.forEach((outcome, index) => {
+        inflightWrites.delete(writes[index][0]);
+        if (outcome.status === 'rejected') {
+          flushHalted = true;
+          if (!hasFailure) {
+            hasFailure = true;
+            firstFailure = outcome.reason;
+          }
         }
-        const accepted = await workspaceTransaction<boolean>(
-          [write.store, 'metadata'],
-          'readwrite',
-          (tx, result) => {
-            /** Reads and merges one record within the same write transaction.
-             * @param None; uses the queued identity and field patch.
-             * @returns Nothing; schedules the record write before transaction completion.
-             */
-            const commit = () => {
-              const store = tx.objectStore(write.store);
-              const request = store.get(identityKey(write.identity));
-              request.onsuccess = () => {
-                const current = request.result as UserRecord | undefined;
-                if (current && current.schemaVersion !== 1) {
-                  tx.abort();
-                  return;
-                }
-                const defaults =
-                  write.store === 'operationStates'
-                    ? { detailByDocument: {} }
-                    : write.store === 'debugDrafts'
-                      ? { bodies: {} }
-                      : {};
-                const merged = mergePatch(current ?? {}, write.patch);
-                delete merged.removedOverrides;
-                store.put({
-                  ...defaults,
-                  ...merged,
-                  ...write.identity,
-                  schemaVersion: 1,
-                  revision: (current?.revision ?? 0) + 1,
-                  updatedAt: Date.now(),
-                });
-                result(true);
-              };
-            };
-            if (write.store === 'debugDrafts')
-              readGenerations(tx, write.identity as OperationIdentity, (value) => {
-                if (!sameGeneration(write.generation, value)) {
-                  result(false);
-                  return;
-                }
-                commit();
-              });
-            else commit();
-          },
-        );
-        if (!accepted) {
-          drafts.delete(keyOf(write.identity));
-          generations.delete(keyOf(write.identity));
-          loadedOperations.delete(keyOf(write.identity));
-          reportPersistenceFailure(
-            new Error('该接口缓存已在其他页面清理，请重新打开接口后继续保存'),
-          );
-        }
-        if (pending.get(key) === write) pending.delete(key);
-        releaseInactiveOperations();
-      } catch (error) {
-        reportPersistenceFailure(error);
-        throw error;
-      }
+      });
+      // Failures stop new transactions from being created, but every transaction already
+      // started is still awaited and removed here, so inflightWrites empties completely
+      // before the rejection escapes and a later retry never consumes a stale promise.
+      if (!flushHalted) schedulePendingWrites();
     }
+    if (hasFailure) throw firstFailure;
   })();
   try {
     await flushing;
   } finally {
     flushing = undefined;
+    flushHalted = false;
   }
 };
 
@@ -421,6 +472,13 @@ export const prepareOperation = async (identity: OperationIdentity): Promise<voi
 export const isOperationPrepared = (identity: OperationIdentity) =>
   loadedOperations.has(keyOf(identity)) && generations.has(keyOf(identity));
 
+/** Reads the clear-generation snapshot current panel content is bound to.
+ * @param identity Interface identity.
+ * @returns Generation captured at hydration or refreshed by an explicit clear.
+ */
+export const readOperationGeneration = (identity: OperationIdentity) =>
+  generations.get(keyOf(identity));
+
 /** Reads the hydrated interface page state.
  * @param identity Interface identity.
  * @returns Page selections or undefined before hydration.
@@ -474,14 +532,24 @@ const sameField = (left: unknown, right: unknown): boolean =>
 /** Saves changed common fields or one body branch without copying inherited global parameters.
  * @param identity Interface identity.
  * @param patch Changed request data.
- * @returns Nothing; stale clear generations are rejected at transaction commit.
+ * @param options Optional binding of the response snapshot to the clear generation it was produced in.
+ * @returns Nothing; writes bound to an outdated generation are dropped immediately, and stale clear generations are rejected at transaction commit.
  */
 export const patchOperationDraft = (
   identity: OperationIdentity,
-  patch: Partial<Pick<DebugDraftRecord, 'common' | 'bodies' | 'session'>>,
+  patch: Partial<Pick<DebugDraftRecord, 'common' | 'bodies' | 'response' | 'session'>>,
+  options?: { responseGeneration?: ClearGeneration },
 ) => {
+  if (
+    patch.response !== undefined &&
+    options?.responseGeneration &&
+    !sameGeneration(generations.get(keyOf(identity)), options.responseGeneration)
+  )
+    return;
   const current = drafts.get(keyOf(identity));
   const changed: RecordPatch = {};
+  if ('response' in patch && !sameField(current?.response, patch.response))
+    changed.response = patch.response;
   if (patch.common)
     changed.common = Object.fromEntries(
       Object.entries(patch.common).filter(
@@ -526,6 +594,7 @@ export const patchOperationDraft = (
     current &&
     !Object.keys(changed.common ?? {}).length &&
     !Object.keys(changed.bodies ?? {}).length &&
+    !Object.hasOwn(changed, 'response') &&
     !Object.keys(changed.session?.overrides ?? {}).length &&
     !changed.removedOverrides?.length &&
     !Object.keys(changed.session ?? {}).some((key) => key !== 'overrides')
@@ -544,7 +613,7 @@ export const patchOperationDraft = (
     store: 'debugDrafts',
     identity,
     patch: changed,
-    generation: generations.get(keyOf(identity)),
+    generation: options?.responseGeneration ?? generations.get(keyOf(identity)),
   });
 };
 

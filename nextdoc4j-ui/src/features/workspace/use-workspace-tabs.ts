@@ -52,6 +52,7 @@ interface Inputs {
   workspaceTabDragRef: RefObject<WorkspaceTabDragState | undefined>;
   workspaceTabsRef: RefObject<HTMLDivElement | null>;
   workspaceTabElementRefs: RefObject<Map<string, HTMLDivElement>>;
+  cancelClosedDebugTarget: (closedTabs: WorkspaceTab[]) => boolean;
 }
 /** Owns WorkspaceTabs state and lifecycle for its caller.
  * @param input Explicit domain inputs and callbacks.
@@ -84,6 +85,7 @@ export function useWorkspaceTabs({
   workspaceTabDragRef,
   workspaceTabsRef,
   workspaceTabElementRefs,
+  cancelClosedDebugTarget,
 }: Inputs) {
   const currentTab = useMemo<WorkspaceTab | undefined>(() => {
     if (!routeMatchesActiveService) return undefined;
@@ -348,22 +350,19 @@ export function useWorkspaceTabs({
   }, [currentTab, workspaceTabs, workspaceTabDragRef, workspaceTabsRef, workspaceTabElementRefs]);
 
   /**
-   * Closes one or more ordinary workspace tabs and navigates away when the current tab is removed.
+   * Closes workspace tabs and redirects when the active or pending destination is removed.
    *
    * @param tabIds Stable identifiers of tabs requested for closing.
    * @returns Nothing; fixed and non-closable tabs remain open.
    */
   const closeWorkspaceTabs = (tabIds: string[]) => {
     const requestedIds = new Set(tabIds);
+    const closesTab = (tab: WorkspaceTab) =>
+      requestedIds.has(tab.id) && tab.closable && !tab.pinned;
     const currentIndex = currentTab
       ? workspaceTabs.findIndex((tab) => tab.id === currentTab.id)
       : -1;
-    const closesCurrent = Boolean(
-      currentTab &&
-      requestedIds.has(currentTab.id) &&
-      workspaceTabs.find((tab) => tab.id === currentTab.id)?.closable &&
-      !workspaceTabs.find((tab) => tab.id === currentTab.id)?.pinned,
-    );
+    const closesCurrent = currentIndex >= 0 && closesTab(workspaceTabs[currentIndex]);
     const closesAllTabs =
       requestedIds.size === workspaceTabs.length &&
       workspaceTabs.every((tab) => requestedIds.has(tab.id));
@@ -377,14 +376,19 @@ export function useWorkspaceTabs({
             route: createHashRoute({ view: 'docs' }),
           },
         ]
-      : workspaceTabs.filter((tab) => !requestedIds.has(tab.id) || !tab.closable || tab.pinned);
+      : workspaceTabs.filter((tab) => !closesTab(tab));
+    const cancelsDebugTarget = cancelClosedDebugTarget(
+      workspaceTabs.filter((tab) => closesAllTabs || closesTab(tab)),
+    );
     setWorkspaceTabs(nextTabs);
-    if (!closesCurrent) return;
-    const fallback = nextTabs[currentIndex] ??
-      nextTabs[currentIndex - 1] ?? {
-        route: createHashRoute({ view: 'docs' }),
-      };
-    window.location.hash = fallback.route;
+    if (!closesCurrent && !cancelsDebugTarget) return;
+    const fallback =
+      closesCurrent || closesAllTabs
+        ? (nextTabs[currentIndex] ?? nextTabs[currentIndex - 1])
+        : currentTab;
+    const route = fallback?.route ?? createHashRoute({ view: 'docs' });
+    if (cancelsDebugTarget) window.location.replace(route);
+    else window.location.hash = route;
   };
 
   /**

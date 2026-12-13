@@ -19,19 +19,10 @@ import type { Schema } from '../../types/openapi';
 import type { Base64ImageInfo } from '../../utils/base64-image';
 import { PlaygroundHint } from './playground-fields';
 import type { ConsoleLogEntry } from './pre-post-types';
+import type { RequestSnapshot } from './response-cache';
 import { formatBytes, type ResponseMetrics } from './response-metrics';
 import { SseEventList } from './sse-event-list';
-import type { DebugParameter, SseEvent } from './types';
-
-interface RequestSnapshot {
-  body: string;
-  contentType: string;
-  cookies: DebugParameter[];
-  headers: Array<[string, string]>;
-  method: string;
-  sentAt: string;
-  url: string;
-}
+import type { SseEvent } from './types';
 
 type ResponseTab = 'headers' | 'request' | 'response' | 'console';
 type ResponseMode = 'pretty' | 'raw';
@@ -588,9 +579,7 @@ export function PlaygroundResponsePanel({
                       <span className="playground-console-badge is-error">异常</span>
                     )}
                     {log.status === 'log-error' && (
-                      <span className="playground-console-badge is-log-error">
-                        错误日志
-                      </span>
+                      <span className="playground-console-badge is-log-error">错误日志</span>
                     )}
                     <span className="playground-console-content">{log.content}</span>
                   </div>

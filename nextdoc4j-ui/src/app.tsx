@@ -440,6 +440,9 @@ export function App() {
   const workspaceTabElementRefs = useRef(new Map<string, HTMLDivElement>());
   const workspaceTabsOrderRef = useRef<WorkspaceTab[]>([]);
   const workspaceTabsScopeRef = useRef<string | undefined>(undefined);
+  const pendingDebugTargetRef = useRef<
+    { hash: string; tabId: string; cancel: () => void } | undefined
+  >(undefined);
   const themeMenuRef = useRef<HTMLDivElement | null>(null);
   const serviceSwitchController = useRef<AbortController | null>(null);
   const scrollWriteFrame = useRef<number | null>(null);
@@ -527,7 +530,14 @@ export function App() {
     });
 
   useEffect(() => {
+    let releaseDebugTarget: (() => void) | undefined;
+    const clearDebugTarget = () => {
+      releaseDebugTarget?.();
+      releaseDebugTarget = undefined;
+      pendingDebugTargetRef.current = undefined;
+    };
     const handler = async () => {
+      clearDebugTarget();
       const targetHash = window.location.hash;
       void flushPending().catch(reportPersistenceFailure);
       if (window.location.hash !== targetHash) return;
@@ -543,13 +553,13 @@ export function App() {
           setWorkspaceCacheReady(true);
         }
       }
-      if (
+      const switchingService =
         nextHashState.serviceId &&
         nextHashState.serviceId !==
           (activeServiceRef.current
             ? getRouteKey(activeServiceRef.current, servicesRef.current)
-            : undefined)
-      ) {
+            : undefined);
+      if (switchingService) {
         const service = servicesRef.current.find(
           (item) => getRouteKey(item, servicesRef.current) === nextHashState.serviceId,
         );
@@ -589,6 +599,28 @@ export function App() {
             targetOperation.path,
           )
         : undefined;
+      if (
+        playgroundOpen &&
+        nextHashState.debug &&
+        !switchingService &&
+        targetOperation &&
+        targetIdentity
+      ) {
+        // Keep the current debugger visible until its replacement can read a hydrated snapshot.
+        // Retain the target through the route commit so a pending flush cannot evict it again.
+        const release = retainOperation(targetIdentity);
+        releaseDebugTarget = release;
+        if (!isOperationPrepared(targetIdentity)) {
+          pendingDebugTargetRef.current = {
+            hash: targetHash,
+            tabId: `operation:${getWorkspaceOperationKey(targetOperation)}`,
+            cancel: clearDebugTarget,
+          };
+          await prepareOperation(targetIdentity).catch(reportPersistenceFailure);
+          if (releaseDebugTarget !== release || window.location.hash !== targetHash) return;
+          pendingDebugTargetRef.current = undefined;
+        }
+      }
       const targetPage = targetIdentity ? readOperationState(targetIdentity) : undefined;
       setHashState({ ...nextHashState, ...targetPage?.debug });
       if (nextHashState.view === 'settings') {
@@ -620,8 +652,18 @@ export function App() {
       }
     };
     window.addEventListener('hashchange', handler);
-    return () => window.removeEventListener('hashchange', handler);
-  }, [gatewayDocument, loadService, replaceWithHome, setLoading, setWorkspaceCacheReady]);
+    return () => {
+      window.removeEventListener('hashchange', handler);
+      clearDebugTarget();
+    };
+  }, [
+    gatewayDocument,
+    loadService,
+    playgroundOpen,
+    replaceWithHome,
+    setLoading,
+    setWorkspaceCacheReady,
+  ]);
 
   useEffect(() => {
     if (!workspaceCacheReady || loading || !activeService) return;
@@ -1458,6 +1500,12 @@ export function App() {
       workspaceTabDragRef,
       workspaceTabsRef,
       workspaceTabElementRefs,
+      cancelClosedDebugTarget: (closedTabs) => {
+        const target = pendingDebugTargetRef.current;
+        if (!target || !closedTabs.some((tab) => tab.id === target.tabId)) return false;
+        target.cancel();
+        return window.location.hash === target.hash;
+      },
     });
 
   /** Opens a result after verifying its target service has become active.

@@ -21,6 +21,7 @@ import {
   clearOperationDrafts,
   countOperationDrafts,
   readOperationDraft,
+  retryPersistence,
 } from '../../../src/features/workspace/storage/repository';
 import type {
   DebugDraftRecord,
@@ -33,6 +34,7 @@ import {
 import { createDocumentationSources } from '../../../src/features/documentation/workspace';
 import { createDebugDraftKey } from '../../../src/features/playground/draft';
 import { createStoredEnvelope } from '../../../src/lib/storage/envelope';
+import { holdWorkspaceWrites } from '../../fixtures/workspace-write-hold';
 
 const scope = (name: string) => ({ appId: `test-${name}`, serviceKey: 'single-app' });
 const body = (value: string) => ({ body: value, formFields: [], urlEncodedFields: [] });
@@ -185,6 +187,96 @@ describe('permanent user workspace persistence', () => {
       tabs: [],
       activeRoute: '#/settings/auth',
     });
+  });
+
+  it('starts replacement writes before an earlier blocked write completes and commits them in order', async () => {
+    const identity = operationIdentity(scope('write-order'), 'get', '/ordered');
+    await prepareOperation(identity);
+    const first: DebugDraftRecord['response'] = {
+      error: '',
+      headers: [],
+      json: undefined,
+      limited: false,
+      rawText: '{"seq":1}',
+      sseDropped: 0,
+      sseEvents: [],
+      text: 'first-write',
+    };
+    const second: DebugDraftRecord['response'] = { ...first, text: 'second-write' };
+    patchOperationDraft(identity, { response: { ...first, text: 'seeded-write' } });
+    await flushPending();
+
+    const hold = await holdWorkspaceWrites();
+    await hold.started;
+    const transactionSpy = vi.spyOn(IDBDatabase.prototype, 'transaction');
+    try {
+      patchOperationDraft(identity, { response: first });
+      const firstFlush = flushPending();
+      await vi.waitFor(() => expect(transactionSpy).toHaveBeenCalledTimes(1));
+
+      // The replacement write enters the queue while the earlier transaction is still blocked;
+      // its transaction must be created immediately instead of awaiting that completion.
+      patchOperationDraft(identity, { response: second });
+      const secondFlush = flushPending();
+      await vi.waitFor(() => expect(transactionSpy).toHaveBeenCalledTimes(2));
+
+      hold.release();
+      await firstFlush;
+      await secondFlush;
+      await hold.done;
+    } finally {
+      hold.release();
+    }
+
+    // IndexedDB executes both readwrite transactions in creation order, so the replacement
+    // commits last even though both transactions existed before either one could start.
+    expect(
+      (await readWorkspaceRecord<DebugDraftRecord>('debugDrafts', identityKey(identity)))?.response
+        ?.text,
+    ).toBe('second-write');
+  });
+
+  it('recovers two concurrent failures of one key with a single retry', async () => {
+    const identity = operationIdentity(scope('concurrent-failure'), 'post', '/users');
+    await prepareOperation(identity);
+    const hold = await holdWorkspaceWrites();
+    await hold.started;
+    const creationSpy = vi.spyOn(IDBDatabase.prototype, 'transaction');
+    // Both transactions of the same key fail while queued behind the held write;
+    // the drain must still settle and remove both before rejecting.
+    const put = vi
+      .spyOn(IDBObjectStore.prototype, 'put')
+      .mockImplementationOnce(() => {
+        throw new DOMException('first', 'QuotaExceededError');
+      })
+      .mockImplementationOnce(() => {
+        throw new DOMException('second', 'QuotaExceededError');
+      });
+    try {
+      patchOperationDraft(identity, { bodies: { json: body('first') } });
+      const firstFlush = flushPending().catch((error: unknown) => error);
+      await vi.waitFor(() => expect(creationSpy).toHaveBeenCalledTimes(1));
+      patchOperationDraft(identity, { bodies: { json: body('second') } });
+      const secondFlush = flushPending().catch((error: unknown) => error);
+      await vi.waitFor(() => expect(creationSpy).toHaveBeenCalledTimes(2));
+      hold.release();
+      await expect(firstFlush).resolves.toBeDefined();
+      await expect(secondFlush).resolves.toBeDefined();
+      await vi.waitFor(() => expect(put).toHaveBeenCalledTimes(2));
+    } finally {
+      hold.release();
+      put.mockRestore();
+    }
+
+    // The first retry must write immediately instead of consuming the rejected promise
+    // the second concurrent transaction left behind in the inflight set.
+    creationSpy.mockClear();
+    await retryPersistence();
+    expect(creationSpy).toHaveBeenCalledTimes(1);
+    expect(
+      (await readWorkspaceRecord<DebugDraftRecord>('debugDrafts', identityKey(identity)))?.bodies
+        .json.body,
+    ).toBe('second');
   });
 
   it('preserves memory and retries a transaction failure without claiming success', async () => {

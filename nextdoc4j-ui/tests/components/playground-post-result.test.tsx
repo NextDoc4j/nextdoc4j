@@ -53,6 +53,9 @@ function Harness({
     setFeedback,
     contentType: 'application/json',
     workflowScope: 'post-result-test',
+    sessionKey:
+      'nextdoc4j:workspace:draft:%5B%22post-result-test%22%2C%22single-app%22%5D:post:%2Fusers:__session__',
+    debugCacheEnabled: false,
     setFlowData: vi.fn(),
     preRequestConfig: { steps: [] },
     timeoutSeconds: 30,
